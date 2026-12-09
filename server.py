@@ -1345,60 +1345,27 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def _render_transcript_markdown(conversation_id: str, title: str, entries: list[dict[str, Any]]) -> str:
-    """Render the transcript as Markdown: a linked question list up top, then each question as a heading
-    (so the preview's Outline lists them) followed by its answer. Tool calls sit in a collapsed block.
-    Uses only Markdown and the basic HTML that GitHub, VS Code and Obsidian previews allow."""
+    """Render only the conversation: each user question as a heading, followed by the agent's reply.
+    No models, tokens, timestamps or tool calls. With several questions, a linked list of them comes first."""
     title = title or f"Conversation {conversation_id[:8]}"
-    turns = _collect_turns(entries)
-    stamps = [e.get("created_at") for e in entries if e.get("created_at")]
-    models = sorted({m for t in turns for m in t["models"] if m})
-    total_tokens = sum(sum(t["tok"]) for t in turns)
-    questions = sum(1 for t in turns if t["user"] is not None)
-    start_dt, end_dt = (_parse_iso(stamps[0]), _parse_iso(stamps[-1])) if stamps else (None, None)
-    duration = _fmt_duration((end_dt - start_dt).total_seconds()) if start_dt and end_dt else "—"
-
-    def clock(ts: str) -> str:
-        dt = _parse_iso(ts)
-        return dt.astimezone().strftime("%H:%M") if dt else ""
+    turns = [t for t in _collect_turns(entries) if t["user"] is not None or t["answer"]]
 
     def question_text(turn: dict[str, Any]) -> str:
         user = turn["user"]
         raw = next((user[k] for k in _EXPORT_TEXT_KEYS if isinstance(user.get(k), str)), "")
         return _user_request_text(raw).strip()
 
-    def first_line(text: str, limit: int = 100) -> str:
+    def first_line(text: str, limit: int) -> str:
         line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "(empty message)")
         return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
-    lines = [
-        f"# {title}",
-        "",
-        " · ".join(
-            x for x in (
-                ", ".join(models),
-                f"{questions} question{'s' if questions != 1 else ''}",
-                f"{_fmt_num(total_tokens)} tokens",
-                duration,
-                _fmt_clock(stamps[0]) if stamps else "",
-            ) if x
-        ),
-        "",
-        '<a id="questions"></a>',
-        "",
-        "## Questions",
-        "",
-    ]
-    qno = 0
-    for turn in turns:
-        if turn["user"] is None:
-            continue
-        qno += 1
-        when = clock(str(turn["user"].get("created_at") or ""))
-        label = first_line(question_text(turn)).replace("[", "\\[").replace("]", "\\]")
-        lines.append(f"{qno}. [{label}](#q{qno})" + (f" &nbsp;<sub>{when}</sub>" if when else ""))
-    if not qno:
-        lines.append("_No questions recorded._")
-    lines += ["", "---", ""]
+    questions = [t for t in turns if t["user"] is not None]
+    lines = [f"# {title}", ""]
+    if len(questions) > 1:
+        for qno, turn in enumerate(questions, 1):
+            label = first_line(question_text(turn), 100).replace("[", "\\[").replace("]", "\\]")
+            lines.append(f"{qno}. [{label}](#q{qno})")
+        lines += ["", "---", ""]
 
     qno = 0
     for turn in turns:
@@ -1406,57 +1373,14 @@ def _render_transcript_markdown(conversation_id: str, title: str, entries: list[
             qno += 1
             q = question_text(turn)
             head = first_line(q, 120)
-            when = clock(str(turn["user"].get("created_at") or ""))
-            lines += [f'<a id="q{qno}"></a>', "", f"## {qno}. {head}", ""]
-            meta = [x for x in (when, f"{_fmt_num(sum(turn['tok']))} tokens" if sum(turn["tok"]) else "") if x]
-            if meta:
-                lines += [f"<sub>{' · '.join(meta)}</sub>", ""]
+            lines += [f'<a id="q{qno}"></a>', "", f"## {head}", ""]
             if q and (q != head or "\n" in q):
                 lines += ["\n".join("> " + ln.rstrip() + "  " if ln.strip() else ">" for ln in q.splitlines()), ""]
-        else:
-            lines += ["## Session start", ""]
+        lines += ["\n\n".join(turn["answer"]) if turn["answer"] else "_No reply._", "", "---", ""]
 
-        lines += ["\n\n".join(turn["answer"]) if turn["answer"] else "_No reply recorded._", ""]
-
-        if turn["calls"]:
-            steps: list[str] = []
-            n = 0
-            for call in turn["calls"]:
-                if call["name"]:
-                    n += 1
-                    inline = _md_inline_args(call["args"])
-                    head_line = f"**{n}.** `{call['name']}`"
-                    if inline:
-                        steps += [f"{head_line} — {inline}", ""]
-                    else:
-                        steps += [head_line, ""]
-                        if call["args"] not in (None, "", {}, []):
-                            body = call["args"] if isinstance(call["args"], str) else json.dumps(call["args"], indent=2, ensure_ascii=False)
-                            steps += [_md_fence(body, "json"), ""]
-                for res in call["results"]:
-                    label = "result" if call["name"] else res["label"]
-                    rt = clock(res["created_at"])
-                    steps += [f"<sub>→ {html.escape(label)}{' · ' + rt if rt else ''}</sub>", ""]
-                    if res["text"]:
-                        steps += [_md_preview_fence(res["text"]), ""]
-            label = f"{n} tool call{'s' if n != 1 else ''}" if n else "Details"
-            lines += ["<details>", f"<summary>{label}</summary>", "", *steps, "</details>", ""]
-
-        foot = []
-        if turn["models"]:
-            foot.append(html.escape(", ".join(dict.fromkeys(turn["models"]))))
-            ti, tc, to = turn["tok"]
-            foot.append(f"in {ti:,} · cache {tc:,} · out {to:,}")
-        back = '<a href="#questions">↑ Questions</a>' if questions > 1 else ""
-        if foot or back:
-            lines += ["<sub>" + " · ".join(foot + ([back] if back else [])) + "</sub>", ""]
-        lines += ["---", ""]
-
-    lines += [
-        f"<sub>Exported {html.escape(datetime.now().astimezone().strftime('%b %d, %Y %H:%M'))} "
-        f"with Session Usage &amp; Telemetry · <code>{conversation_id}</code></sub>"
-    ]
-    return "\n".join(lines).rstrip() + "\n"
+    while lines and lines[-1] in ("", "---"):
+        lines.pop()
+    return "\n".join(lines) + "\n"
 
 
 def _user_request_text(text: str) -> str:
@@ -2073,8 +1997,8 @@ def get_quota_summary() -> CallToolResult:
     title="Export Conversation",
     description=(
         "Export a specific Antigravity conversation transcript to a file. "
-        "format is 'html' (self-contained page styled like the chat view), 'markdown' (readable transcript "
-        "with prompts, replies and tool calls) or 'json' (raw transcript JSONL). Writes to output_dir if given, otherwise to the plugin's exports folder, "
+        "format is 'html' (self-contained page styled like the chat view), 'markdown' (only the user's "
+        "questions and the agent's replies; no models, tokens or tool calls) or 'json' (raw transcript JSONL). Writes to output_dir if given, otherwise to the plugin's exports folder, "
         "and returns the file path."
     ),
 )

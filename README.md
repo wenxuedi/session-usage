@@ -17,7 +17,7 @@ An Antigravity IDE plugin and MCP App that shows, on one screen, how full the cu
 - **All sessions**: every IDE and CLI session in one searchable list — last active, context used and total tokens. Click a row to inspect it.
 - **Pinning**: the pin button uses Antigravity's own pin, so it matches the conversation list in the IDE. Pinned sessions sit at the top.
 - **Safe cleanup**: **Delete all** removes the listed sessions but always keeps pinned ones (and, by default, the active one). Pins are re-read right before deleting, so a session pinned a moment ago is never removed. A pinned session can still be deleted on its own from its row.
-- **Export**: save the selected conversation as Markdown — each question collapses to its answer, tool calls and per-turn tokens. From chat, the `export_conversation` tool also writes HTML or raw JSONL.
+- **Export**: save the selected conversation as Markdown — just your questions and the agent's replies, with a linked list of questions at the top. From chat, the `export_conversation` tool also writes HTML or raw JSONL.
 - **Matches the IDE theme**: colours, fonts and corner radii come from the host's theme variables, in light and dark.
 
 ## Quick Setup
