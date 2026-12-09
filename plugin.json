@@ -1,0 +1,12 @@
+{
+  "name": "session-usage",
+  "displayName": "Session Usage & Telemetry",
+  "version": "1.2.0",
+  "description": "See how full the session's context window is, its token usage, and all local sessions — with pinning, Markdown export and safe cleanup.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Session Usage & Telemetry dashboard",
+    "How full is the context window in this session?",
+    "Export this conversation to Markdown"
+  ]
+}
