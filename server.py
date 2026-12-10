@@ -1919,9 +1919,7 @@ def _xlsx_styles() -> str:
     font = '<font><sz val="{sz}"/><color rgb="{color}"/><name val="Calibri"/><family val="2"/>{extra}</font>'
     fonts = [
         font.format(sz=11, color="FF1F2937", extra=""),                       # 0 body
-        font.format(sz=15, color="FF1F4E79", extra="<b/>"),                   # 1 title
-        font.format(sz=9, color="FF6B7280", extra="<i/>"),                    # 2 subtitle
-        font.format(sz=11, color="FFFFFFFF", extra="<b/>"),                   # 3 header
+        font.format(sz=11, color="FFFFFFFF", extra="<b/>"),                   # 1 header
     ]
     fills = (
         '<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
@@ -1949,12 +1947,10 @@ def _xlsx_styles() -> str:
 
     xfs = [
         xf(),                                                  # 0 default
-        xf(font_id=1, v="bottom"),                             # 1 title
-        xf(font_id=2, v="top"),                                # 2 subtitle
-        xf(font_id=3, fill=2, border=1, h="left", wrap=True),  # 3 header, text column
-        xf(font_id=3, fill=2, border=1, h="right", wrap=True), # 4 header, number column
+        xf(font_id=1, fill=2, border=1, h="left", wrap=True),  # 1 header, text column
+        xf(font_id=1, fill=2, border=1, h="right", wrap=True), # 2 header, number column
     ]
-    for zebra in (0, 3):                                       # 5.. plain rows, then shaded rows
+    for zebra in (0, 3):                                       # 3.. plain rows, then shaded rows
         xfs.append(xf(border=1, v="top", wrap=True, fill=zebra))                      # text
         xfs.append(xf(num=3, border=1, v="top", h="right", fill=zebra))               # integer  #,##0
         xfs += [xf(num=_XLSX_DECIMAL_FMT_BASE + d - 1, border=1, v="top", h="right", fill=zebra) for d in range(1, 7)]
@@ -1974,8 +1970,8 @@ def _xlsx_styles() -> str:
 
 class _XS:
     """cellXfs indices from _xlsx_styles(). Body styles: base + (BAND if shaded row)."""
-    TITLE, SUBTITLE, HEAD_TEXT, HEAD_NUM = 1, 2, 3, 4
-    TEXT, INT, DEC1 = 5, 6, 7   # DEC1..DEC6 = 7..12
+    HEAD_TEXT, HEAD_NUM = 1, 2
+    TEXT, INT, DEC1 = 3, 4, 5   # DEC1..DEC6 = 5..10
     BAND = 8
 
 
@@ -1990,9 +1986,9 @@ def _xlsx_cell(ref: str, value: str, style: int, number: str | None = None) -> s
     return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{_xml_text(value)}</t></is></c>'
 
 
-def _xlsx_sheet_xml(title: str, subtitle: str, rows: list[list[str]]) -> tuple[str, str]:
-    """One styled sheet: title, subtitle, then the table (header on row 3) with borders, banded rows,
-    number formats, a filter on the header and the header frozen. Returns (sheet XML, the table's range)."""
+def _xlsx_sheet_xml(rows: list[list[str]]) -> str:
+    """One styled sheet holding the table from A1: a dark header row, borders, banded rows and number formats,
+    with the header frozen. Plain cells, not an Excel table or filter, and the sheet's gridlines stay on."""
     ncols = len(rows[0])
     header, body = rows[0], rows[1:]
     numbers = [[_xlsx_number(v) for v in row] for row in body]
@@ -2010,10 +2006,8 @@ def _xlsx_sheet_xml(title: str, subtitle: str, rows: list[list[str]]) -> tuple[s
         widths.append(round(min(55.0, max(10.0, longest)), 1))
     cols = "".join(f'<col min="{c}" max="{c}" width="{w}" customWidth="1"/>' for c, w in enumerate(widths, 1))
 
-    first, last = 3, 3 + len(body)
+    first, last = 1, 1 + len(body)
     out = [
-        f'<row r="1" ht="26" customHeight="1">{_xlsx_cell("A1", title, _XS.TITLE)}</row>',
-        f'<row r="2" ht="18" customHeight="1">{_xlsx_cell("A2", subtitle, _XS.SUBTITLE)}</row>',
         f'<row r="{first}" ht="24" customHeight="1">'
         + "".join(_xlsx_cell(f"{_xlsx_col(c)}{first}", v, _XS.HEAD_NUM if numeric_col[c - 1] else _XS.HEAD_TEXT)
                   for c, v in enumerate(header, 1))
@@ -2025,56 +2019,46 @@ def _xlsx_sheet_xml(title: str, subtitle: str, rows: list[list[str]]) -> tuple[s
         cells = []
         for c, (value, number) in enumerate(zip(row, nrow), 1):
             ref = f"{_xlsx_col(c)}{r}"
-            if number is not None:
+            if number is not None and numeric_col[c - 1]:
                 decimals = col_decimals[c - 1]
                 cells.append(_xlsx_cell(ref, value, (_XS.DEC1 + decimals - 1 if decimals else _XS.INT) + band, number))
+            elif number is not None:
+                # A number in a text column (e.g. "10" among "true" / "US_GOMO"): still a number, but shown
+                # as written and left-aligned like the rest of its column.
+                cells.append(_xlsx_cell(ref, value, _XS.TEXT + band, number))
             else:
                 cells.append(_xlsx_cell(ref, value, _XS.TEXT + band))
         out.append(f'<row r="{r}">{"".join(cells)}</row>')
 
-    table_range = f"A{first}:{_xlsx_col(ncols)}{last}"
-    xml = (
+    return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         '<sheetPr><tabColor rgb="FF1F4E79"/><pageSetUpPr fitToPage="1"/></sheetPr>'
         f'<dimension ref="A1:{_xlsx_col(ncols)}{last}"/>'
-        '<sheetViews><sheetView showGridLines="0" workbookViewId="0">'
+        '<sheetViews><sheetView workbookViewId="0">'
         f'<pane ySplit="{first}" topLeftCell="A{first + 1}" activePane="bottomLeft" state="frozen"/>'
         f'<selection pane="bottomLeft" activeCell="A{first + 1}" sqref="A{first + 1}"/></sheetView></sheetViews>'
         '<sheetFormatPr defaultRowHeight="18" customHeight="1"/>'
         f'<cols>{cols}</cols><sheetData>{"".join(out)}</sheetData>'
-        + (f'<autoFilter ref="{table_range}"/>' if body else "")
-        + '<printOptions horizontalCentered="1"/>'
+        '<printOptions horizontalCentered="1"/>'
         '<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>'
         '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>'
         "</worksheet>"
     )
-    return xml, table_range
 
 
 def _build_xlsx(sheet: dict[str, Any], chat_title: str = "") -> bytes:
     """A styled .xlsx workbook (Excel, Google Sheets, LibreOffice), built with the standard library, holding
-    one table: a title (the question), a dark header row with filters, borders, banded rows and number formats."""
+    one table from A1: a dark header row, borders, banded rows and number formats, without filters."""
     import io
 
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    subtitle = " · ".join(p for p in (chat_title, f"Exported {stamp}") if p)
     # The sheet holds plain text: emphasis and code marks removed, links as "text (url)".
     rows = [[_md_cell_text(c) for c in row] for row in sheet["rows"]]
-    title = f'{sheet["name"]} — {sheet["question"]}' if sheet["question"] else sheet["name"]
-    xml, rng = _xlsx_sheet_xml(title, subtitle, rows)
-    parts = [(sheet["name"], xml, rng)]
+    parts = [(sheet["name"], _xlsx_sheet_xml(rows))]
 
     ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     ct_sheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
-    # Excel records each sheet's filter range as a hidden name; include it so Excel opens the filters as its own.
-    defined = "".join(
-        f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">'
-        + html.escape("'" + name.replace("'", "''") + "'!" + re.sub(r"([A-Z]+)(\d+)", r"$\1$\2", rng), quote=False)
-        + "</definedName>"
-        for i, (name, _, rng) in enumerate(parts)
-    )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml",
@@ -2105,8 +2089,8 @@ def _build_xlsx(sheet: dict[str, Any], chat_title: str = "") -> bytes:
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             f'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{ns_rel}">'
             '<bookViews><workbookView activeTab="0"/></bookViews><sheets>'
-            + "".join(f'<sheet name="{html.escape(name)}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _, _) in enumerate(parts, 1))
-            + f"</sheets><definedNames>{defined}</definedNames></workbook>")
+            + "".join(f'<sheet name="{html.escape(name)}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _) in enumerate(parts, 1))
+            + "</sheets></workbook>")
         z.writestr("xl/_rels/workbook.xml.rels",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -2114,7 +2098,7 @@ def _build_xlsx(sheet: dict[str, Any], chat_title: str = "") -> bytes:
                       for i in range(1, len(parts) + 1))
             + f'<Relationship Id="rId{len(parts) + 1}" Type="{ns_rel}/styles" Target="styles.xml"/></Relationships>')
         z.writestr("xl/styles.xml", _xlsx_styles())
-        for i, (_, xml, _) in enumerate(parts, 1):
+        for i, (_, xml) in enumerate(parts, 1):
             z.writestr(f"xl/worksheets/sheet{i}.xml", xml)
     return buf.getvalue()
 
@@ -2185,7 +2169,18 @@ def _chat_export_name(conversation_id: str, title: str) -> str:
 
 
 def _export_basename(conversation_id: str, title: str) -> str:
-    return f"{_chat_export_name(conversation_id, title)}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    return f"{_chat_export_name(conversation_id, title)}-{_export_stamp()}"
+
+
+def _export_stamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _title_filename(conversation_id: str, title: str) -> str:
+    """The chat title as a file name that is valid on Windows, macOS and Linux."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", title)
+    name = re.sub(r"\s+", " ", name).strip().rstrip(". ")[:80].rstrip(". ")
+    return name or _chat_export_name(conversation_id, title)
 
 
 # Each chat gets its own folder in exports/, with one subfolder per kind of export.
@@ -2282,13 +2277,13 @@ def save_diagram_images(conversation_id: str, images: list[dict[str, Any]]) -> d
 
     loaded = _load_conversation_for_export(conversation_id)
     title = loaded[1] if not isinstance(loaded, str) else ""
-    base = _export_basename(conversation_id, title)
+    stamp = _export_stamp()
     exports_dir = _chat_export_dir(conversation_id, title, "png")
     paths: list[str] = []
     try:
         exports_dir.mkdir(parents=True, exist_ok=True)
         for name, data in pngs:
-            out_path = exports_dir / f"{base}-{name}.png"
+            out_path = exports_dir / f"{name}-{stamp}.png"
             out_path.write_bytes(data)
             paths.append(str(out_path))
     except OSError as exc:
@@ -2314,13 +2309,13 @@ def _export_tables_to_files(
     if not sheets:
         return {"ok": False, "message": "No tables found in this conversation.", "conversation_id": conversation_id}
     target_dir = Path(output_dir).expanduser() if output_dir else _chat_export_dir(conversation_id, title, "xlsx")
-    base = _export_basename(conversation_id, title)
+    stamp = _export_stamp()
     paths: list[str] = []
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         for sheet in sheets:
             name = re.sub(r"[^A-Za-z0-9]+", "-", sheet["name"]).strip("-").lower()
-            out_path = target_dir / f"{base}-{name}.xlsx"
+            out_path = target_dir / f"{name}-{stamp}.xlsx"
             out_path.write_bytes(_build_xlsx(sheet, title))
             paths.append(str(out_path))
     except OSError as exc:
@@ -2361,7 +2356,9 @@ def export_conversation_to_file(
         content = _render_transcript_markdown(conversation_id, title, entries)
 
     target_dir = Path(output_dir).expanduser() if output_dir else _chat_export_dir(conversation_id, title, export_format)
-    filename = _export_basename(conversation_id, title) + _EXPORT_FORMATS[export_format]
+    # Markdown is named after the chat title (a new export replaces the last one); other formats are stamped.
+    stem = _title_filename(conversation_id, title) if export_format == "markdown" else _export_basename(conversation_id, title)
+    filename = stem + _EXPORT_FORMATS[export_format]
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         out_path = target_dir / filename
