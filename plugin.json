@@ -7,6 +7,7 @@
   "suggestedPrompts": [
     "Open the Session Usage & Telemetry dashboard",
     "How full is the context window in this session?",
-    "Export this conversation to Markdown"
+    "Export this conversation to Markdown",
+    "Export the tables in this conversation to Excel"
   ]
 }

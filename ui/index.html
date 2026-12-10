@@ -313,6 +313,8 @@ container holding the app. Specify either width or maxWidth, and either height o
     trash: (s = 15) => icon('<path d="M4 7l16 0"/><path d="M10 11l0 6"/><path d="M14 11l0 6"/><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12"/><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3"/>', s),
     pin: (s = 15) => icon('<path d="M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4"/><path d="M9 15l-4.5 4.5"/><path d="M14.5 4l5.5 5.5"/>', s),
     pinFilled: (s = 15) => `<span class="ico"><svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4z" fill="currentColor"/><path d="M9 15l-4.5 4.5"/><path d="M14.5 4l5.5 5.5"/></svg></span>`,
+    table: (s = 15) => icon('<path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14z"/><path d="M3 10h18"/><path d="M10 3v18"/>', s),
+    diagram: (s = 15) => icon('<path d="M3 4h6v5h-6z"/><path d="M15 15h6v5h-6z"/><path d="M15 4h6v5h-6z"/><path d="M6 9v3a1 1 0 0 0 1 1h11v2"/><path d="M18 9v6"/>', s),
     search: (s = 15) => icon('<path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/>', s, 2),
   };
 
@@ -392,6 +394,11 @@ container holding the app. Specify either width or maxWidth, and either height o
     }
   }
 
+  // With more than one exported file, open their folder instead of copying them.
+  function manyFiles(exp) {
+    return !!(exp && exp.paths && exp.paths.length > 1);
+  }
+
   function renderSession(s) {
     const sessions = DATA.sessions || [];
     const options = sessions.some(x => x.conversation_id === s.conversation_id) ? sessions : [s, ...sessions];
@@ -409,11 +416,15 @@ container holding the app. Specify either width or maxWidth, and either height o
         </select>
         <span class="spacer"></span>
         <button id="exportBtn" class="btn btn-primary" title="Export this conversation to a Markdown file" ${BUSY ? "disabled" : ""}>${ICON.download()} Export</button>
+        <button id="exportTablesBtn" class="btn" title="Export every table in this conversation to an Excel file (opens in Google Sheets too)" ${BUSY ? "disabled" : ""}>${ICON.table()} Export tables</button>
+        <button id="exportDiagramsBtn" class="btn" title="Save every Mermaid diagram in this conversation as a full-size PNG image" ${BUSY ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
         <button id="deleteSelectedBtn" class="btn" ${BUSY ? "disabled" : ""}>${ICON.trash()} Delete</button>
       </section>
       ${exp ? `
         <div class="notice ${exp.ok ? "" : "err"}">
-          ${exp.ok ? `<input id="exportPath" readonly value="${esc(exp.path)}">` : `<span style="flex:1">${esc(exp.message)}</span>`}
+          ${exp.ok ? `<input id="exportPath" readonly value="${esc(exp.path)}" title="${esc(exp.message)}">` : `<span style="flex:1">${esc(exp.message)}</span>`}
+          ${exp.ok && manyFiles(exp) ? `<button id="openFolderBtn" class="link-btn" title="${esc(exp.open ? exp.open.message : `Open the folder with the ${exp.paths.length} exported files`)}" ${BUSY ? "disabled" : ""}>${exp.open ? (exp.open.ok ? "Opened" : "Open failed") : "Open folder"}</button>` : ""}
+          ${exp.ok && !manyFiles(exp) ? `<button id="copyFileBtn" class="link-btn" title="${esc(exp.copy ? exp.copy.message : "Copy the exported file itself, to paste into a folder or a chat")}" ${BUSY ? "disabled" : ""}>${exp.copy ? (exp.copy.ok ? "Copied" : "Copy failed") : "Copy file"}</button>` : ""}
           ${exp.ok ? '<button id="copyPathBtn" class="link-btn">Copy path</button>' : ""}
           <button id="dismissExportBtn" class="link-btn">Dismiss</button>
         </div>` : ""}
@@ -602,9 +613,36 @@ container holding the app. Specify either width or maxWidth, and either height o
       EXPORT_RESULT = (res && res.structuredContent) || { ok: false, message: "Export failed.", conversation_id: cid };
       render();
     });
+    on("exportTablesBtn", "onclick", async () => {
+      const cid = DATA.selected_session?.conversation_id;
+      if (!cid) return;
+      const res = await callTool("app_export_conversation", { conversation_id: cid, format: "xlsx" });
+      EXPORT_RESULT = (res && res.structuredContent) || { ok: false, message: "Export failed.", conversation_id: cid };
+      render();
+    });
+    on("exportDiagramsBtn", "onclick", async () => {
+      const cid = DATA.selected_session?.conversation_id;
+      if (!cid) return;
+      EXPORT_RESULT = await exportDiagrams(cid);
+      render();
+    });
     on("copyPathBtn", "onclick", async e => {
       const ok = await copyText(EXPORT_RESULT?.path || "", document.getElementById("exportPath"));
-      e.target.textContent = ok ? "Copied" : "Press Ctrl+C";
+      e.target.textContent = ok ? "Copied" : (/Mac/.test(navigator.platform || navigator.userAgent) ? "Press ⌘C" : "Press Ctrl+C");
+    });
+    on("openFolderBtn", "onclick", async () => {
+      const exp = EXPORT_RESULT;
+      if (!exp) return;
+      const res = await callTool("app_open_export_folder", { path: exp.path || "" });
+      exp.open = (res && res.structuredContent) || { ok: false, message: "Open failed." };
+      render();
+    });
+    on("copyFileBtn", "onclick", async () => {
+      const exp = EXPORT_RESULT;
+      if (!exp) return;
+      const res = await callTool("app_copy_export_file", exp.paths ? { paths: exp.paths } : { path: exp.path || "" });
+      exp.copy = (res && res.structuredContent) || { ok: false, message: "Copy failed." };
+      render();
     });
     on("dismissExportBtn", "onclick", () => { EXPORT_RESULT = null; render(); });
     on("dismissNoticeBtn", "onclick", () => { NOTICE = null; render(); });
@@ -667,6 +705,80 @@ container holding the app. Specify either width or maxWidth, and either height o
       const r = res && res.structuredContent && res.structuredContent.delete_result;
       if (r) { NOTICE = { ok: r.ok, message: r.message }; render(); }
     });
+  }
+
+  // Mermaid (bundled with the plugin, about 6 MB) is fetched from the server the first time diagrams are exported.
+  async function loadMermaid() {
+    if (window.mermaid) return window.mermaid;
+    const res = await callTool("app_get_mermaid_js", {});
+    const r = res && res.structuredContent;
+    if (!r || !r.ok) throw new Error((r && r.message) || "Mermaid library not available.");
+    const script = document.createElement("script");
+    script.textContent = r.script;
+    document.head.appendChild(script);
+    if (!window.mermaid) throw new Error("Mermaid library failed to load.");
+    // Plain SVG text labels (no HTML inside the SVG), so the browser can also draw it to a PNG.
+    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default", htmlLabels: false, flowchart: { htmlLabels: false } });
+    return window.mermaid;
+  }
+
+  // Render one diagram at its full natural size as a PNG (2x, white background). Throws if the browser can't draw it.
+  async function renderDiagramImage(mermaid, id, source) {
+    const { svg } = await mermaid.render(id, source);
+    const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    const el = doc.documentElement;
+    const vb = (el.getAttribute("viewBox") || "").split(/[\s,]+/).map(Number);
+    const w = vb.length === 4 && vb[2] > 0 ? vb[2] : parseFloat(el.getAttribute("width")) || 800;
+    const h = vb.length === 4 && vb[3] > 0 ? vb[3] : parseFloat(el.getAttribute("height")) || 600;
+    // Mermaid sizes the SVG to its container (width="100%", max-width); pin it to the diagram's own size.
+    el.setAttribute("width", String(w));
+    el.setAttribute("height", String(h));
+    el.style.removeProperty("max-width");
+    const svgText = new XMLSerializer().serializeToString(el);
+    // 2x for sharp text, scaled down only as far as needed to stay inside the browser's canvas limits.
+    const scale = Math.min(2, 16000 / Math.max(w, h), Math.sqrt(120e6 / (w * h)));
+    const bytes = new TextEncoder().encode(svgText);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const img = new Image();
+    img.src = "data:image/svg+xml;base64," + btoa(bin);
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/png").split(",")[1];
+  }
+
+  async function exportDiagrams(cid) {
+    const listed = await callTool("app_get_diagrams", { conversation_id: cid });
+    const found = listed && listed.structuredContent;
+    if (!found || !found.ok) return found || { ok: false, message: "Export failed.", conversation_id: cid };
+    let mermaid;
+    try { mermaid = await loadMermaid(); }
+    catch (err) { return { ok: false, message: String(err.message || err), conversation_id: cid }; }
+
+    BUSY = true; render();
+    const images = [], failed = [];
+    for (const [i, d] of found.diagrams.entries()) {
+      try {
+        images.push({ name: d.name, png_base64: await renderDiagramImage(mermaid, `su-diagram-${Date.now()}-${i}`, d.source) });
+      } catch {
+        failed.push(d.name);
+      } finally {
+        // Mermaid leaves an error graphic in the page when a diagram has a syntax error.
+        document.querySelectorAll('[id^="dsu-diagram-"]').forEach(n => n.remove());
+      }
+    }
+    BUSY = false;
+    if (!images.length) return { ok: false, message: `None of the diagrams could be drawn as PNG (${failed.join(", ")}).`, conversation_id: cid };
+    const saved = await callTool("app_save_diagram_images", { conversation_id: cid, images });
+    const r = (saved && saved.structuredContent) || { ok: false, message: "Export failed.", conversation_id: cid };
+    if (r.ok && failed.length) r.message += ` Skipped (syntax error, or couldn't be drawn as PNG): ${failed.join(", ")}.`;
+    return r;
   }
 
   async function copyText(text, inputEl) {

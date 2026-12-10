@@ -279,6 +279,7 @@ $RequiredFiles = @(
     @("server.py"),
     @("mcp_config.json"),
     @("ui", "index.html"),
+    @("ui", "vendor", "mermaid.min.js"),
     @("skills", "session-usage", "SKILL.md")
 )
 foreach ($parts in $RequiredFiles) {
@@ -300,7 +301,8 @@ if (-not $SameDir) {
         $TargetNorm,
         (Join-Path $TargetNorm "assets"),
         (Join-Paths $TargetNorm @("skills", "session-usage")),
-        (Join-Path $TargetNorm "ui")
+        (Join-Path $TargetNorm "ui"),
+        (Join-Paths $TargetNorm @("ui", "vendor"))
     )
     foreach ($dir in $DirsToCreate) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -312,6 +314,8 @@ if (-not $SameDir) {
         @("README.md"),
         @("mcp_config.json"),
         @("ui", "index.html"),
+        @("ui", "vendor", "mermaid.min.js"),
+        @("ui", "vendor", "mermaid.LICENSE"),
         @("skills", "session-usage", "SKILL.md")
     )
     foreach ($parts in $FilesToCopy) {

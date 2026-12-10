@@ -97,7 +97,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 fi
 
 # Validate source directory looks like the plugin
-for req in plugin.json server.py mcp_config.json ui/index.html skills/session-usage/SKILL.md; do
+for req in plugin.json server.py mcp_config.json ui/index.html ui/vendor/mermaid.min.js skills/session-usage/SKILL.md; do
   [[ -f "${SOURCE_DIR}/${req}" ]] || die "Missing required plugin file: ${SOURCE_DIR}/${req}"
 done
 
@@ -144,12 +144,14 @@ fi
 # Copy plugin files when source and target differ
 if [[ "$TARGET_REAL" != "$SOURCE_DIR" ]]; then
   log "Installing plugin files to ${TARGET_DIR}..."
-  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui"
+  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui/vendor"
   cp -f "${SOURCE_DIR}/plugin.json" "${TARGET_DIR}/plugin.json"
   cp -f "${SOURCE_DIR}/server.py" "${TARGET_DIR}/server.py"
   cp -f "${SOURCE_DIR}/README.md" "${TARGET_DIR}/README.md"
   cp -f "${SOURCE_DIR}/mcp_config.json" "${TARGET_DIR}/mcp_config.json"
   cp -f "${SOURCE_DIR}/ui/index.html" "${TARGET_DIR}/ui/index.html"
+  cp -f "${SOURCE_DIR}/ui/vendor/mermaid.min.js" "${TARGET_DIR}/ui/vendor/mermaid.min.js"
+  cp -f "${SOURCE_DIR}/ui/vendor/mermaid.LICENSE" "${TARGET_DIR}/ui/vendor/mermaid.LICENSE"
   cp -f "${SOURCE_DIR}/skills/session-usage/SKILL.md" "${TARGET_DIR}/skills/session-usage/SKILL.md"
   if [[ -f "${SOURCE_DIR}/assets/logo.svg" ]]; then
     cp -f "${SOURCE_DIR}/assets/logo.svg" "${TARGET_DIR}/assets/logo.svg"

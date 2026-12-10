@@ -1,9 +1,12 @@
 {
   "mcpServers": {
     "usage": {
-      "command": "python3",
-      "args": ["${PLUGIN_ROOT}/server.py", "--data-dir", "${PLUGIN_DATA}"]
+      "command": "/home/admin/.gemini/config/plugins/session-usage/.venv/bin/python3",
+      "args": [
+        "${PLUGIN_ROOT}/server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
     }
   }
 }
-

@@ -11,11 +11,13 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from mcp.types import CallToolResult, TextContent
 APP_URI = "ui://session-usage/dashboard.html"
 PLUGIN_ROOT = Path(__file__).resolve().parent
 DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "index.html"
+MERMAID_JS_PATH = PLUGIN_ROOT / "ui" / "vendor" / "mermaid.min.js"
 
 DEFAULT_CONTEXT_CEILING = 256_000
 
@@ -1263,7 +1266,7 @@ def _delete_conversation_storage(conversation_id: str, delete_conversation: bool
     return False, "No storage artifacts found for this conversation."
 
 
-_EXPORT_FORMATS = {"html": ".html", "markdown": ".md", "json": ".jsonl"}
+_EXPORT_FORMATS = {"html": ".html", "markdown": ".md", "json": ".jsonl", "xlsx": ".xlsx"}
 _EXPORT_TEXT_KEYS = ("content", "text", "response", "message", "output", "result")
 _EXPORT_SKIP_KEYS = {
     "type", "created_at", "step_index", "model", "input_tokens", "cache_read_tokens",
@@ -1806,24 +1809,348 @@ def _render_transcript_html(conversation_id: str, title: str, entries: list[dict
     )
 
 
-def export_conversation_to_file(
-    conversation_id: str, export_format: str = "markdown", output_dir: str | None = None
-) -> dict[str, Any]:
-    """Export one conversation transcript to a file. Returns {ok, message, path?, ...}."""
-    if not _UUID_RE.match(conversation_id or ""):
-        return {"ok": False, "message": "Invalid conversation ID format."}
-    export_format = (export_format or "markdown").lower()
-    if export_format not in _EXPORT_FORMATS:
-        return {"ok": False, "message": f"Unsupported format '{export_format}'. Use: {', '.join(_EXPORT_FORMATS)}."}
+def _split_md_row(line: str) -> list[str]:
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line)]
 
+
+def _is_md_table_separator(line: str) -> bool:
+    # Needs a pipe, so a "---" horizontal rule under a line that happens to contain "|" is not a table.
+    if "-" not in line or "|" not in line:
+        return False
+    cells = _split_md_row(line)
+    return bool(cells) and all(re.fullmatch(r":?-+:?", c) for c in cells)
+
+
+def _extract_md_tables(text: str) -> list[list[list[str]]]:
+    """Find the Markdown pipe tables in text (outside code fences). Each table is a list of rows, header first."""
+    tables: list[list[list[str]]] = []
+    lines = text.splitlines()
+    fence = ""
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if marker and (not fence or marker.group(1).startswith(fence)):
+            fence = "" if fence else marker.group(1)
+            i += 1
+            continue
+        if not fence and "|" in stripped and i + 1 < len(lines) and _is_md_table_separator(lines[i + 1]):
+            header = _split_md_row(stripped)
+            width = len(header)
+            if width == len(_split_md_row(lines[i + 1])):
+                rows = [header]
+                i += 2
+                while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                    row = _split_md_row(lines[i])
+                    rows.append((row + [""] * width)[:width])
+                    i += 1
+                tables.append(rows)
+                continue
+        i += 1
+    return tables
+
+
+_MD_INLINE_RE = re.compile(r"(`[^`]+`|\*\*.+?\*\*|__.+?__|~~.+?~~|(?<![\w*])\*(?!\s).+?(?<!\s)\*(?![\w*]))")
+
+
+def _md_cell_runs(cell: str) -> list[tuple[str, str]]:
+    """A Markdown table cell as (text, style) runs, style one of "", "b", "i", "s", "code": the way the
+    chat shows it. Line breaks kept, links as "text (url)"."""
+    s = re.sub(r"<br\s*/?>", "\n", cell, flags=re.IGNORECASE)
+    s = re.sub(r"!?\[([^\]]*)\]\(([^)\s]*)[^)]*\)",
+               lambda m: m.group(2) if m.group(1) in ("", m.group(2)) else f"{m.group(1)} ({m.group(2)})", s)
+
+    def unescape(text: str) -> str:
+        return re.sub(r"\\([\\`*_{}\[\]()#+\-.!|<>~])", r"\1", text)
+
+    runs: list[tuple[str, str]] = []
+    for part in _MD_INLINE_RE.split(s.strip()):
+        if not part:
+            continue
+        if part.startswith("`"):
+            runs.append((part[1:-1], "code"))
+        elif part.startswith(("**", "__")):
+            runs.append((unescape(part[2:-2]), "b"))
+        elif part.startswith("~~"):
+            runs.append((unescape(part[2:-2]), "s"))
+        elif part.startswith("*") and len(part) > 2:
+            runs.append((unescape(part[1:-1]), "i"))
+        else:
+            runs.append((unescape(part), ""))
+    return runs
+
+
+def _md_cell_text(cell: str) -> str:
+    """Plain text of a Markdown table cell: line breaks kept, links as "text (url)", emphasis and code marks removed."""
+    return "".join(text for text, _ in _md_cell_runs(cell)).strip()
+
+
+def _xlsx_number(text: str) -> str | None:
+    """The cell's value as a number, or None to keep it as text (leading zeros, IDs and phone numbers stay text)."""
+    plain = text.replace(",", "") if re.fullmatch(r"-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?", text) else text
+    return plain if re.fullmatch(r"-?(0|[1-9]\d{0,14})(\.\d+)?", plain) else None
+
+
+def _xlsx_col(n: int) -> str:
+    name = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        name = chr(65 + r) + name
+    return name
+
+
+def _xml_text(text: str) -> str:
+    return html.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)[:32767], quote=False)
+
+
+_XLSX_DECIMAL_FMT_BASE = 164  # custom number formats 164.. = "#,##0.0" .. "#,##0.000000"
+
+
+def _xlsx_styles() -> str:
+    """Workbook styles. cellXfs indices are fixed and used by _XS below."""
+    decimal_fmts = "".join(
+        f'<numFmt numFmtId="{_XLSX_DECIMAL_FMT_BASE + d - 1}" formatCode="#,##0.{"0" * d}"/>' for d in range(1, 7)
+    )
+    font = '<font><sz val="{sz}"/><color rgb="{color}"/><name val="Calibri"/><family val="2"/>{extra}</font>'
+    fonts = [
+        font.format(sz=11, color="FF1F2937", extra=""),                       # 0 body
+        font.format(sz=15, color="FF1F4E79", extra="<b/>"),                   # 1 title
+        font.format(sz=9, color="FF6B7280", extra="<i/>"),                    # 2 subtitle
+        font.format(sz=11, color="FFFFFFFF", extra="<b/>"),                   # 3 header
+    ]
+    fills = (
+        '<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/><bgColor indexed="64"/></patternFill></fill>'  # 2 header
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF1F5FB"/><bgColor indexed="64"/></patternFill></fill>'  # 3 zebra
+    )
+    thin = '<{side} style="thin"><color rgb="FFD5DDE8"/></{side}>'
+    borders = (
+        '<border><left/><right/><top/><bottom/><diagonal/></border>'
+        "<border>" + "".join(thin.format(side=s) for s in ("left", "right", "top", "bottom")) + "<diagonal/></border>"
+    )
+
+    def xf(num=0, font_id=0, fill=0, border=0, h="", v="center", wrap=False):
+        # Table cells (those with a border) get a one-step indent, so text doesn't touch the cell edges.
+        attrs = f'vertical="{v}"'
+        if border:
+            attrs += f' horizontal="{h or "left"}" indent="1"'
+        elif h:
+            attrs += f' horizontal="{h}"'
+        if wrap:
+            attrs += ' wrapText="1"'
+        align = f"<alignment {attrs}/>"
+        return (f'<xf numFmtId="{num}" fontId="{font_id}" fillId="{fill}" borderId="{border}" xfId="0" applyNumberFormat="1" '
+                f'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">{align}</xf>')
+
+    xfs = [
+        xf(),                                                  # 0 default
+        xf(font_id=1, v="bottom"),                             # 1 title
+        xf(font_id=2, v="top"),                                # 2 subtitle
+        xf(font_id=3, fill=2, border=1, h="left", wrap=True),  # 3 header, text column
+        xf(font_id=3, fill=2, border=1, h="right", wrap=True), # 4 header, number column
+    ]
+    for zebra in (0, 3):                                       # 5.. plain rows, then shaded rows
+        xfs.append(xf(border=1, v="top", wrap=True, fill=zebra))                      # text
+        xfs.append(xf(num=3, border=1, v="top", h="right", fill=zebra))               # integer  #,##0
+        xfs += [xf(num=_XLSX_DECIMAL_FMT_BASE + d - 1, border=1, v="top", h="right", fill=zebra) for d in range(1, 7)]
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<numFmts count="6">{decimal_fmts}</numFmts>'
+        f'<fonts count="{len(fonts)}">{"".join(fonts)}</fonts>'
+        f'<fills count="4">{fills}</fills>'
+        f'<borders count="2">{borders}</borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        f'<cellXfs count="{len(xfs)}">{"".join(xfs)}</cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        "</styleSheet>"
+    )
+
+
+class _XS:
+    """cellXfs indices from _xlsx_styles(). Body styles: base + (BAND if shaded row)."""
+    TITLE, SUBTITLE, HEAD_TEXT, HEAD_NUM = 1, 2, 3, 4
+    TEXT, INT, DEC1 = 5, 6, 7   # DEC1..DEC6 = 7..12
+    BAND = 8
+
+
+def _xlsx_text_width(text: str) -> float:
+    """Rough column width of text in Excel character units (wide scripts count double)."""
+    return max((sum(2 if ord(ch) > 0x2E7F else 1 for ch in line) for line in text.splitlines()), default=0)
+
+
+def _xlsx_cell(ref: str, value: str, style: int, number: str | None = None) -> str:
+    if number is not None:
+        return f'<c r="{ref}" s="{style}"><v>{number}</v></c>'
+    return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{_xml_text(value)}</t></is></c>'
+
+
+def _xlsx_sheet_xml(title: str, subtitle: str, rows: list[list[str]]) -> tuple[str, str]:
+    """One styled sheet: title, subtitle, then the table (header on row 3) with borders, banded rows,
+    number formats, a filter on the header and the header frozen. Returns (sheet XML, the table's range)."""
+    ncols = len(rows[0])
+    header, body = rows[0], rows[1:]
+    numbers = [[_xlsx_number(v) for v in row] for row in body]
+    numeric_col = [bool(body) and all(numbers[r][c] is not None or not body[r][c] for r in range(len(body)))
+                   and any(numbers[r][c] is not None for r in range(len(body))) for c in range(ncols)]
+    # One decimal count per column (the most any of its numbers has), so 79 and 249.5 show as 79.00 and 249.50.
+    col_decimals = [min(6, max([len(n.split(".")[1]) for row in numbers for n in [row[c]] if n and "." in n], default=0))
+                    for c in range(ncols)]
+
+    widths = []
+    for c in range(ncols):
+        longest = max([_xlsx_text_width(header[c]) * 1.15 + 4] +
+                      [_xlsx_text_width(f"{float(n):,.{col_decimals[c]}f}" if n else row[c]) + 4
+                       for row, nrow in zip(body, numbers) for n in [nrow[c]]])
+        widths.append(round(min(55.0, max(10.0, longest)), 1))
+    cols = "".join(f'<col min="{c}" max="{c}" width="{w}" customWidth="1"/>' for c, w in enumerate(widths, 1))
+
+    first, last = 3, 3 + len(body)
+    out = [
+        f'<row r="1" ht="26" customHeight="1">{_xlsx_cell("A1", title, _XS.TITLE)}</row>',
+        f'<row r="2" ht="18" customHeight="1">{_xlsx_cell("A2", subtitle, _XS.SUBTITLE)}</row>',
+        f'<row r="{first}" ht="24" customHeight="1">'
+        + "".join(_xlsx_cell(f"{_xlsx_col(c)}{first}", v, _XS.HEAD_NUM if numeric_col[c - 1] else _XS.HEAD_TEXT)
+                  for c, v in enumerate(header, 1))
+        + "</row>",
+    ]
+    for i, (row, nrow) in enumerate(zip(body, numbers)):
+        r = first + 1 + i
+        band = _XS.BAND if i % 2 else 0
+        cells = []
+        for c, (value, number) in enumerate(zip(row, nrow), 1):
+            ref = f"{_xlsx_col(c)}{r}"
+            if number is not None:
+                decimals = col_decimals[c - 1]
+                cells.append(_xlsx_cell(ref, value, (_XS.DEC1 + decimals - 1 if decimals else _XS.INT) + band, number))
+            else:
+                cells.append(_xlsx_cell(ref, value, _XS.TEXT + band))
+        out.append(f'<row r="{r}">{"".join(cells)}</row>')
+
+    table_range = f"A{first}:{_xlsx_col(ncols)}{last}"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheetPr><tabColor rgb="FF1F4E79"/><pageSetUpPr fitToPage="1"/></sheetPr>'
+        f'<dimension ref="A1:{_xlsx_col(ncols)}{last}"/>'
+        '<sheetViews><sheetView showGridLines="0" workbookViewId="0">'
+        f'<pane ySplit="{first}" topLeftCell="A{first + 1}" activePane="bottomLeft" state="frozen"/>'
+        f'<selection pane="bottomLeft" activeCell="A{first + 1}" sqref="A{first + 1}"/></sheetView></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="18" customHeight="1"/>'
+        f'<cols>{cols}</cols><sheetData>{"".join(out)}</sheetData>'
+        + (f'<autoFilter ref="{table_range}"/>' if body else "")
+        + '<printOptions horizontalCentered="1"/>'
+        '<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>'
+        '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>'
+        "</worksheet>"
+    )
+    return xml, table_range
+
+
+def _build_xlsx(sheet: dict[str, Any], chat_title: str = "") -> bytes:
+    """A styled .xlsx workbook (Excel, Google Sheets, LibreOffice), built with the standard library, holding
+    one table: a title (the question), a dark header row with filters, borders, banded rows and number formats."""
+    import io
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    subtitle = " · ".join(p for p in (chat_title, f"Exported {stamp}") if p)
+    # The sheet holds plain text: emphasis and code marks removed, links as "text (url)".
+    rows = [[_md_cell_text(c) for c in row] for row in sheet["rows"]]
+    title = f'{sheet["name"]} — {sheet["question"]}' if sheet["question"] else sheet["name"]
+    xml, rng = _xlsx_sheet_xml(title, subtitle, rows)
+    parts = [(sheet["name"], xml, rng)]
+
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ct_sheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+    # Excel records each sheet's filter range as a hidden name; include it so Excel opens the filters as its own.
+    defined = "".join(
+        f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">'
+        + html.escape("'" + name.replace("'", "''") + "'!" + re.sub(r"([A-Z]+)(\d+)", r"$\1$\2", rng), quote=False)
+        + "</definedName>"
+        for i, (name, _, rng) in enumerate(parts)
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+            + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="{ct_sheet}"/>' for i in range(1, len(parts) + 1))
+            + "</Types>")
+        z.writestr("_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{ns_rel}/officeDocument" Target="xl/workbook.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+            "</Relationships>")
+        z.writestr("docProps/core.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" '
+            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+            f"<dc:title>{_xml_text(chat_title or 'Conversation tables')}</dc:title><dc:creator>Session Usage &amp; Telemetry</dc:creator>"
+            f'<dcterms:created xsi:type="dcterms:W3CDTF">{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}</dcterms:created>'
+            "</cp:coreProperties>")
+        z.writestr("xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            f'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{ns_rel}">'
+            '<bookViews><workbookView activeTab="0"/></bookViews><sheets>'
+            + "".join(f'<sheet name="{html.escape(name)}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _, _) in enumerate(parts, 1))
+            + f"</sheets><definedNames>{defined}</definedNames></workbook>")
+        z.writestr("xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(f'<Relationship Id="rId{i}" Type="{ns_rel}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                      for i in range(1, len(parts) + 1))
+            + f'<Relationship Id="rId{len(parts) + 1}" Type="{ns_rel}/styles" Target="styles.xml"/></Relationships>')
+        z.writestr("xl/styles.xml", _xlsx_styles())
+        for i, (_, xml, _) in enumerate(parts, 1):
+            z.writestr(f"xl/worksheets/sheet{i}.xml", xml)
+    return buf.getvalue()
+
+
+def _conversation_table_sheets(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every Markdown table in the user's questions and the agent's replies: {name, question, rows},
+    rows holding the Markdown cells, named after the question it belongs to."""
+    sheets: list[dict[str, Any]] = []
+    qno = 0
+    for turn in _collect_turns(entries):
+        texts = list(turn["answer"])
+        question = ""
+        if turn["user"] is not None:
+            qno += 1
+            user = turn["user"]
+            raw = _user_request_text(next((user[k] for k in _EXPORT_TEXT_KEYS if isinstance(user.get(k), str)), ""))
+            texts.insert(0, raw)
+            question = next((ln.strip() for ln in raw.splitlines() if ln.strip() and "|" not in ln), "")
+            question = question if len(question) <= 120 else question[:119].rstrip() + "…"
+        tables = [t for text in texts for t in _extract_md_tables(text)]
+        for k, rows in enumerate(tables, 1):
+            name = f"Q{qno} table {k}" if qno else f"Table {k}"
+            sheets.append({"name": name if len(tables) > 1 or not qno else f"Q{qno} table", "question": question, "rows": rows})
+    return sheets
+
+
+def _load_conversation_for_export(conversation_id: str) -> tuple[list[dict[str, Any]], str] | str:
+    """The transcript entries and title of a conversation, or an error message."""
     transcript, _ = _find_transcript(conversation_id)
     if transcript is None:
-        return {"ok": False, "message": "No local transcript found for this conversation."}
+        return "No local transcript found for this conversation."
 
     try:
         raw = transcript.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return {"ok": False, "message": f"Failed to read transcript: {exc}"}
+        return f"Failed to read transcript: {exc}"
 
     entries: list[dict[str, Any]] = []
     for line in raw.splitlines():
@@ -1849,7 +2176,183 @@ def export_conversation_to_file(
             if e.get("type") == "USER_INPUT":
                 title = _extract_user_title(str(e.get("content") or ""))
                 break
+    return entries, title
 
+
+def _chat_export_name(conversation_id: str, title: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-").lower()[:50]
+    return f"{slug + '-' if slug else ''}{conversation_id[:8]}"
+
+
+def _export_basename(conversation_id: str, title: str) -> str:
+    return f"{_chat_export_name(conversation_id, title)}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+
+# Each chat gets its own folder in exports/, with one subfolder per kind of export.
+_EXPORT_SUBFOLDERS = {"markdown": "Markdown", "xlsx": "Excel", "png": "Diagrams", "html": "HTML", "json": "JSON"}
+
+
+def _chat_export_dir(conversation_id: str, title: str, kind: str) -> Path:
+    """exports/<chat name>/<Markdown|Excel|Diagrams|HTML|JSON>/"""
+    return _DATA_DIR / "exports" / _chat_export_name(conversation_id, title) / _EXPORT_SUBFOLDERS[kind]
+
+
+def _extract_mermaid_blocks(text: str) -> list[str]:
+    """The source of every ```mermaid (or ~~~mermaid) fenced block in text."""
+    blocks: list[str] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"\s*(`{3,}|~{3,})\s*mermaid\b", lines[i], re.IGNORECASE)
+        if not m:
+            i += 1
+            continue
+        fence = m.group(1)
+        body: list[str] = []
+        i += 1
+        while i < len(lines) and not re.match(rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$", lines[i]):
+            body.append(lines[i])
+            i += 1
+        i += 1
+        source = "\n".join(body).strip()
+        if source:
+            blocks.append(source)
+    return blocks
+
+
+def _conversation_diagrams(entries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Every Mermaid diagram in the user's questions and the agent's replies, named after the question it belongs to."""
+    diagrams: list[dict[str, str]] = []
+    qno = 0
+    for turn in _collect_turns(entries):
+        texts = list(turn["answer"])
+        if turn["user"] is not None:
+            qno += 1
+            user = turn["user"]
+            texts.insert(0, _user_request_text(next((user[k] for k in _EXPORT_TEXT_KEYS if isinstance(user.get(k), str)), "")))
+        blocks = [b for text in texts for b in _extract_mermaid_blocks(text)]
+        for k, source in enumerate(blocks, 1):
+            name = f"Q{qno} diagram {k}" if qno else f"Diagram {k}"
+            diagrams.append({"name": name if len(blocks) > 1 or not qno else f"Q{qno} diagram", "source": source})
+    return diagrams
+
+
+def get_conversation_diagrams(conversation_id: str) -> dict[str, Any]:
+    if not _UUID_RE.match(conversation_id or ""):
+        return {"ok": False, "message": "Invalid conversation ID format."}
+    loaded = _load_conversation_for_export(conversation_id)
+    if isinstance(loaded, str):
+        return {"ok": False, "message": loaded, "conversation_id": conversation_id}
+    diagrams = _conversation_diagrams(loaded[0])
+    if not diagrams:
+        return {"ok": False, "message": "No diagrams found in this conversation.", "conversation_id": conversation_id}
+    return {"ok": True, "message": f"Found {len(diagrams)} diagram(s).", "diagrams": diagrams, "conversation_id": conversation_id}
+
+
+_MAX_DIAGRAM_IMAGES = 100
+_MAX_DIAGRAM_BYTES = 40 * 1024 * 1024
+
+
+def save_diagram_images(conversation_id: str, images: list[dict[str, Any]]) -> dict[str, Any]:
+    """Write the diagrams the dashboard drew as PNG files in the exports folder, one file per diagram.
+    Returns {ok, message, path (the file, or the exports folder when there are several), paths, ...}."""
+    import base64
+    import binascii
+
+    if not _UUID_RE.match(conversation_id or ""):
+        return {"ok": False, "message": "Invalid conversation ID format."}
+    if not isinstance(images, list) or not images:
+        return {"ok": False, "message": "No diagrams to save.", "conversation_id": conversation_id}
+    if len(images) > _MAX_DIAGRAM_IMAGES:
+        return {"ok": False, "message": f"Too many diagrams (max {_MAX_DIAGRAM_IMAGES}).", "conversation_id": conversation_id}
+
+    pngs: list[tuple[str, bytes]] = []
+    for image in images:
+        if not isinstance(image, dict) or not isinstance(image.get("png_base64"), str):
+            continue
+        try:
+            png = base64.b64decode(image["png_base64"], validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        if png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) <= _MAX_DIAGRAM_BYTES:
+            name = re.sub(r"[^A-Za-z0-9]+", "-", str(image.get("name") or "diagram")).strip("-").lower()[:60]
+            pngs.append((name or "diagram", png))
+    if not pngs:
+        return {"ok": False, "message": "None of the diagrams could be saved.", "conversation_id": conversation_id}
+
+    loaded = _load_conversation_for_export(conversation_id)
+    title = loaded[1] if not isinstance(loaded, str) else ""
+    base = _export_basename(conversation_id, title)
+    exports_dir = _chat_export_dir(conversation_id, title, "png")
+    paths: list[str] = []
+    try:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        for name, data in pngs:
+            out_path = exports_dir / f"{base}-{name}.png"
+            out_path.write_bytes(data)
+            paths.append(str(out_path))
+    except OSError as exc:
+        return {"ok": False, "message": f"Failed to write diagrams: {exc}", "conversation_id": conversation_id}
+
+    return {
+        "ok": True,
+        "message": (f"Saved the diagram to {paths[0]}" if len(paths) == 1
+                    else f"Saved {len(paths)} diagrams as PNG files in {exports_dir}"),
+        "path": paths[0] if len(paths) == 1 else str(exports_dir),
+        "paths": paths,
+        "format": "png",
+        "conversation_id": conversation_id,
+    }
+
+
+def _export_tables_to_files(
+    conversation_id: str, title: str, entries: list[dict[str, Any]], output_dir: str | None
+) -> dict[str, Any]:
+    """Write each table in the conversation to its own .xlsx file. Returns {ok, message, path (the file,
+    or the folder when there are several), paths, ...}."""
+    sheets = _conversation_table_sheets(entries)
+    if not sheets:
+        return {"ok": False, "message": "No tables found in this conversation.", "conversation_id": conversation_id}
+    target_dir = Path(output_dir).expanduser() if output_dir else _chat_export_dir(conversation_id, title, "xlsx")
+    base = _export_basename(conversation_id, title)
+    paths: list[str] = []
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for sheet in sheets:
+            name = re.sub(r"[^A-Za-z0-9]+", "-", sheet["name"]).strip("-").lower()
+            out_path = target_dir / f"{base}-{name}.xlsx"
+            out_path.write_bytes(_build_xlsx(sheet, title))
+            paths.append(str(out_path))
+    except OSError as exc:
+        return {"ok": False, "message": f"Failed to write export: {exc}", "conversation_id": conversation_id}
+    return {
+        "ok": True,
+        "message": (f"Exported the table to {paths[0]}" if len(paths) == 1
+                    else f"Exported {len(paths)} tables, one Excel file each, to {target_dir}"),
+        "path": paths[0] if len(paths) == 1 else str(target_dir),
+        "paths": paths,
+        "format": "xlsx",
+        "conversation_id": conversation_id,
+    }
+
+
+def export_conversation_to_file(
+    conversation_id: str, export_format: str = "markdown", output_dir: str | None = None
+) -> dict[str, Any]:
+    """Export one conversation transcript to a file. Returns {ok, message, path?, ...}."""
+    if not _UUID_RE.match(conversation_id or ""):
+        return {"ok": False, "message": "Invalid conversation ID format."}
+    export_format = (export_format or "markdown").lower()
+    if export_format not in _EXPORT_FORMATS:
+        return {"ok": False, "message": f"Unsupported format '{export_format}'. Use: {', '.join(_EXPORT_FORMATS)}."}
+
+    loaded = _load_conversation_for_export(conversation_id)
+    if isinstance(loaded, str):
+        return {"ok": False, "message": loaded}
+    entries, title = loaded
+
+    if export_format == "xlsx":
+        return _export_tables_to_files(conversation_id, title, entries, output_dir)
     if export_format == "json":
         content = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
     elif export_format == "html":
@@ -1857,10 +2360,8 @@ def export_conversation_to_file(
     else:
         content = _render_transcript_markdown(conversation_id, title, entries)
 
-    target_dir = Path(output_dir).expanduser() if output_dir else _DATA_DIR / "exports"
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-").lower()[:50]
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    filename = f"{slug + '-' if slug else ''}{conversation_id[:8]}-{stamp}{_EXPORT_FORMATS[export_format]}"
+    target_dir = Path(output_dir).expanduser() if output_dir else _chat_export_dir(conversation_id, title, export_format)
+    filename = _export_basename(conversation_id, title) + _EXPORT_FORMATS[export_format]
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         out_path = target_dir / filename
@@ -1876,6 +2377,151 @@ def export_conversation_to_file(
         "entries": len(entries),
         "conversation_id": conversation_id,
     }
+
+
+# Run with the system Python (python3-gobject): it owns the X11 clipboard and offers the file the way
+# file managers copy one, then exits as soon as anything else is copied.
+_CLIPBOARD_FILE_HELPER = r"""
+import sys
+from pathlib import Path
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk
+uris = [Path(p).as_uri() for p in sys.argv[1:]]
+payloads = [
+    ("x-special/gnome-copied-files", "\n".join(["copy"] + uris).encode()),
+    ("text/uri-list", "".join(u + "\r\n" for u in uris).encode()),
+]
+w = Gtk.Invisible()
+sel = Gdk.Atom.intern("CLIPBOARD", False)
+for i, (name, _) in enumerate(payloads):
+    Gtk.selection_add_target(w, sel, Gdk.Atom.intern(name, False), i)
+w.connect("selection-get", lambda _w, data, info, _t: data.set(data.get_target(), 8, payloads[info][1]))
+w.connect("selection-clear-event", lambda *_: Gtk.main_quit())
+if not Gtk.selection_owner_set(w, sel, Gdk.CURRENT_TIME):
+    sys.exit(1)
+print("ok", flush=True)
+Gtk.main()
+"""
+
+
+# Run with macOS's osascript (JavaScript for Automation): puts file URLs on the general pasteboard,
+# like Cmd+C in Finder. The paths come in through the environment, one per line.
+_MAC_COPY_FILES_JXA = """
+ObjC.import('AppKit');
+var raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('SESSION_USAGE_COPY_PATHS'));
+var urls = raw.split('\\n').filter(function (p) { return p.length > 0; })
+  .map(function (p) { return $.NSURL.fileURLWithPath(p); });
+var pb = $.NSPasteboard.generalPasteboard;
+pb.clearContents;
+if (!pb.writeObjects(urls)) { throw new Error('The pasteboard refused the files.'); }
+'ok';
+"""
+
+
+def copy_files_to_clipboard(paths: list[str]) -> dict[str, Any]:
+    """Put exported files on the OS clipboard as files, so they can be pasted into a folder or a chat."""
+    exports_dir = (_DATA_DIR / "exports").resolve()
+    files: list[Path] = []
+    for path in paths or []:
+        try:
+            file_path = Path(path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            return {"ok": False, "message": "The exported file no longer exists."}
+        if exports_dir not in file_path.parents or not file_path.is_file():
+            return {"ok": False, "message": "Only files in the plugin's exports folder can be copied."}
+        files.append(file_path)
+    if not files:
+        return {"ok": False, "message": "No file to copy."}
+    copied = {"ok": True, "message": f"Copied {files[0].name if len(files) == 1 else f'{len(files)} files'} to the clipboard."}
+
+    try:
+        if sys.platform == "win32":
+            # Windows PowerShell 5.1 (always installed): its Set-Clipboard -LiteralPath copies files as a
+            # file drop list, like Ctrl+C in Explorer. PowerShell 7's Set-Clipboard has no -LiteralPath.
+            powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            # The paths go in through the environment, one per line, so quotes or non-ASCII characters can't break the command.
+            env = dict(os.environ, SESSION_USAGE_COPY_PATHS="\n".join(str(f) for f in files))
+            done = subprocess.run(
+                [str(powershell) if powershell.is_file() else "powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
+                 "-Command", "Set-Clipboard -LiteralPath ($env:SESSION_USAGE_COPY_PATHS -split \"`n\") -ErrorAction Stop"],
+                capture_output=True, text=True, timeout=15, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout or "").strip().splitlines()
+                return {"ok": False, "message": f"Could not copy the file: {detail[0] if detail else 'PowerShell failed.'}"}
+            return copied
+
+        if sys.platform == "darwin":
+            env = dict(os.environ, SESSION_USAGE_COPY_PATHS="\n".join(str(f) for f in files))
+            done = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", _MAC_COPY_FILES_JXA],
+                                  capture_output=True, text=True, timeout=15, env=env)
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout or "").strip().splitlines()
+                return {"ok": False, "message": f"Could not copy the file: {detail[-1] if detail else 'osascript failed.'}"}
+            return copied
+
+        # Linux and other X11/Wayland desktops.
+        uri_list = "".join(f.as_uri() + "\r\n" for f in files).encode()
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            subprocess.run(["wl-copy", "--type", "text/uri-list"], input=uri_list,
+                           check=True, capture_output=True, timeout=15)
+            return copied
+
+        system_python = next((c for c in ("/usr/bin/python3", "/usr/local/bin/python3") if os.access(c, os.X_OK)), None)
+        if system_python:
+            proc = subprocess.Popen(
+                [system_python, "-c", _CLIPBOARD_FILE_HELPER, *(str(f) for f in files)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            ready = proc.stdout.readline().strip() == b"ok"
+            proc.stdout.close()
+            if ready:
+                return copied
+
+        if shutil.which("xclip"):
+            # xclip stays in the background to serve the clipboard, so don't wait for it.
+            proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "text/uri-list"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+            proc.stdin.write(uri_list)
+            proc.stdin.close()
+            return copied
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "message": f"Could not copy the file: {exc}"}
+
+    return {"ok": False, "message": "Could not copy the file: install python3-gobject, xclip or wl-clipboard."}
+
+
+def open_export_folder(path: str) -> dict[str, Any]:
+    """Open the plugin's exports folder (or a folder inside it) in the system file manager."""
+    exports_dir = (_DATA_DIR / "exports").resolve()
+    try:
+        folder = Path(path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return {"ok": False, "message": "The exports folder no longer exists."}
+    if not folder.is_dir() or (folder != exports_dir and exports_dir not in folder.parents):
+        return {"ok": False, "message": "Only the plugin's exports folder can be opened."}
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(folder))  # type: ignore[attr-defined]  # Explorer
+        elif sys.platform == "darwin":
+            subprocess.Popen(["/usr/bin/open", str(folder)],  # Finder
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        else:
+            opener = next((c for c in ("xdg-open", "gio") if shutil.which(c)), None)
+            if opener is None:
+                return {"ok": False, "message": "Could not open the folder: xdg-open is not installed."}
+            subprocess.Popen([opener, *(["open"] if opener == "gio" else []), str(folder)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except OSError as exc:
+        return {"ok": False, "message": f"Could not open the folder: {exc}"}
+    return {"ok": True, "message": f"Opened {folder}."}
 
 
 def _fmt_num(n: int) -> str:
@@ -1998,7 +2644,7 @@ def get_quota_summary() -> CallToolResult:
     description=(
         "Export a specific Antigravity conversation transcript to a file. "
         "format is 'html' (self-contained page styled like the chat view), 'markdown' (only the user's "
-        "questions and the agent's replies; no models, tokens or tool calls) or 'json' (raw transcript JSONL). Writes to output_dir if given, otherwise to the plugin's exports folder, "
+        "questions and the agent's replies; no models, tokens or tool calls), 'json' (raw transcript JSONL) or 'xlsx' (every Markdown table in the conversation, each in its own Excel file, for Excel or Google Sheets; returns the list of files in 'paths'). Writes to output_dir if given, otherwise to the plugin's exports folder under <chat name>/<Markdown|Excel|HTML|JSON>/, "
         "and returns the file path."
     ),
 )
@@ -2016,11 +2662,84 @@ def export_conversation(
 @mcp.tool(
     name="app_export_conversation",
     title="Export Conversation",
-    description="App-only tool to export a conversation transcript to an HTML, Markdown or JSONL file.",
+    description="App-only tool to export a conversation transcript to an HTML, Markdown or JSONL file, or each of its tables to its own Excel file.",
     meta={"ui": {"visibility": ["app"]}},
 )
 def app_export_conversation(conversation_id: str, format: str = "markdown") -> CallToolResult:
     result = export_conversation_to_file(conversation_id, format)
+    return CallToolResult(
+        content=[TextContent(type="text", text=result["message"])],
+        structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_get_diagrams",
+    title="Get Conversation Diagrams",
+    description="App-only tool returning the Mermaid source of every diagram in a conversation, for the dashboard to render.",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_get_diagrams(conversation_id: str) -> CallToolResult:
+    result = get_conversation_diagrams(conversation_id)
+    return CallToolResult(
+        content=[TextContent(type="text", text=result["message"])],
+        structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_get_mermaid_js",
+    title="Get Mermaid Library",
+    description="App-only tool returning the bundled Mermaid library, loaded by the dashboard only when it renders diagrams.",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_get_mermaid_js() -> CallToolResult:
+    try:
+        result = {"ok": True, "script": MERMAID_JS_PATH.read_text(encoding="utf-8")}
+    except OSError as exc:
+        result = {"ok": False, "message": f"Mermaid library not found: {exc}"}
+    return CallToolResult(
+        content=[TextContent(type="text", text="Mermaid library loaded." if result["ok"] else result["message"])],
+        structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_save_diagram_images",
+    title="Save Diagram Images",
+    description="App-only tool to save diagrams rendered by the dashboard as PNG files in the exports folder.",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_save_diagram_images(conversation_id: str, images: list[dict[str, Any]]) -> CallToolResult:
+    result = save_diagram_images(conversation_id, images)
+    return CallToolResult(
+        content=[TextContent(type="text", text=result["message"])],
+        structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_open_export_folder",
+    title="Open Exports Folder",
+    description="App-only tool to open the plugin's exports folder in the system file manager.",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_open_export_folder(path: str) -> CallToolResult:
+    result = open_export_folder(path)
+    return CallToolResult(
+        content=[TextContent(type="text", text=result["message"])],
+        structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_copy_export_file",
+    title="Copy Exported File",
+    description="App-only tool to put exported files on the OS clipboard as files (path, or paths for several).",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_copy_export_file(path: str = "", paths: list[str] | None = None) -> CallToolResult:
+    result = copy_files_to_clipboard(paths or [path])
     return CallToolResult(
         content=[TextContent(type="text", text=result["message"])],
         structuredContent=result,
