@@ -7,6 +7,7 @@ PLUGIN_NAME="session-usage"
 MIN_PY_MAJOR=3
 MIN_PY_MINOR=10
 MCP_SPEC="mcp>=2.0.0"
+CRYPTO_SPEC="cryptography>=42"  # pin sync passphrase encryption
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 INSTALL_SCOPE="global"
@@ -206,13 +207,13 @@ if [[ "$USE_VENV" -eq 1 ]]; then
     log "Reusing existing virtual environment at ${VENV_DIR}..."
   fi
   log "Installing ${MCP_SPEC} into virtual environment..."
-  "$PYTHON_BIN" -m pip install --upgrade "$MCP_SPEC"
+  "$PYTHON_BIN" -m pip install --upgrade "$MCP_SPEC" "$CRYPTO_SPEC"
 else
   "$HOST_PY" -m pip --version >/dev/null 2>&1 || die "pip not found for ${HOST_PY}."
   log "Installing ${MCP_SPEC} into user site-packages..."
   # Homebrew Pythons refuse --user installs into their own site-packages (PEP 668) unless told otherwise.
-  "$HOST_PY" -m pip install --user --upgrade --break-system-packages "$MCP_SPEC" 2>/dev/null \
-    || "$HOST_PY" -m pip install --user --upgrade "$MCP_SPEC"
+  "$HOST_PY" -m pip install --user --upgrade --break-system-packages "$MCP_SPEC" "$CRYPTO_SPEC" 2>/dev/null \
+    || "$HOST_PY" -m pip install --user --upgrade "$MCP_SPEC" "$CRYPTO_SPEC"
   PYTHON_BIN="$("$HOST_PY" -c "import os, sys; print(os.path.abspath(sys.executable))")"
 fi
 

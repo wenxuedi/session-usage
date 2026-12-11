@@ -106,6 +106,16 @@ Run the script for each device's system, signed in to the same Google account. E
 - Turn sync off: `--off` (Windows: `-Off`). Drive files are kept.
 - Run the script on one device first, so the Drive folder exists before the others look for it; two devices creating it at the same moment can leave two folders with the same name.
 
+#### Passphrase encryption
+
+Open the cloud button's panel and enter a passphrase (8+ characters) under **Encrypt**, or run `.venv/bin/python server.py --set-pin-sync-passphrase` (asks for it on the terminal). Then everything the plugin writes to the shared folder is encrypted with AES-256-GCM, with a key derived from the passphrase by scrypt: chat databases, brain files, annotations, chat titles and device names, and the pin files. Only chat ids, update times and a hash of each chat's rows stay readable. Each device keeps the derived key in its plugin data (`pin_sync_key.json`, readable only by you), never the passphrase.
+
+- Turning encryption on deletes the copies already in the folder; they are uploaded again encrypted. Earlier plain copies may still be in your Drive's trash: empty it to remove them.
+- On each other device, enter the same passphrase (**Unlock**). Until then that device stops syncing and never writes unencrypted copies.
+- **Change** or **Remove encryption** (or **Reset** on a device that forgot the passphrase) deletes the copies in the folder and starts over; the other devices lock until they get the new passphrase. A forgotten passphrase can't be recovered, but chats on each device are kept.
+- Update the plugin on every device first: an older pin-sync version doesn't know about encryption.
+- Needs the Python package `cryptography`, which the install scripts add.
+
 ### Update / Uninstall
 
 - **Update (Linux)**: `git pull && bash install.sh`

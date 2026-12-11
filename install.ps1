@@ -11,6 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $PluginName = "session-usage"
 $McpSpec = "mcp>=2.0.0"
+$CryptoSpec = "cryptography>=42"  # pin sync passphrase encryption
 
 function Write-Log {
     param([string]$Message)
@@ -354,7 +355,7 @@ if (-not $SystemPython) {
     }
 
     Write-Log "Installing $McpSpec into virtual environment..."
-    Invoke-Checked -Exe $PythonBin -Arguments @("-m", "pip", "install", "--upgrade", $McpSpec) -FailureMessage "Failed to install $McpSpec into virtual environment"
+    Invoke-Checked -Exe $PythonBin -Arguments @("-m", "pip", "install", "--upgrade", $McpSpec, $CryptoSpec) -FailureMessage "Failed to install $McpSpec into virtual environment"
 }
 else {
     $PythonBin = $HostPython
@@ -368,7 +369,7 @@ else {
     }
 
     Write-Log "Installing $McpSpec into user site-packages..."
-    Invoke-Checked -Exe $PythonBin -Arguments @("-m", "pip", "install", "--user", "--upgrade", $McpSpec) -FailureMessage "Failed to install $McpSpec into user site-packages"
+    Invoke-Checked -Exe $PythonBin -Arguments @("-m", "pip", "install", "--user", "--upgrade", $McpSpec, $CryptoSpec) -FailureMessage "Failed to install $McpSpec into user site-packages"
 }
 
 $McpConfigPath = Join-Path $TargetReal "mcp_config.json"

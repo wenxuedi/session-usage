@@ -5,6 +5,7 @@ PLUGIN_NAME="session-usage"
 MIN_PY_MAJOR=3
 MIN_PY_MINOR=10
 MCP_SPEC="mcp>=2.0.0"
+CRYPTO_SPEC="cryptography>=42"  # pin sync passphrase encryption
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 INSTALL_SCOPE="global"
@@ -221,7 +222,7 @@ if [[ "$USE_VENV" -eq 1 ]]; then
   fi
 
   log "Installing ${MCP_SPEC} into virtual environment..."
-  "$PYTHON_BIN" -m pip install --upgrade "$MCP_SPEC"
+  "$PYTHON_BIN" -m pip install --upgrade "$MCP_SPEC" "$CRYPTO_SPEC"
 
   PYTHON_CFG_BIN="$(to_native_path "$PYTHON_BIN")"
   update_mcp_config "$(to_native_path "${TARGET_REAL}/mcp_config.json")" "$PYTHON_CFG_BIN" "$PYTHON_BIN"
@@ -235,7 +236,7 @@ else
     die "pip not found for python3. On Fedora, install it with: sudo dnf install -y python3-pip"
   fi
   log "Installing ${MCP_SPEC} into user site-packages..."
-  "${HOST_PY_CMD[@]}" -m pip install --user --upgrade "$MCP_SPEC"
+  "${HOST_PY_CMD[@]}" -m pip install --user --upgrade "$MCP_SPEC" "$CRYPTO_SPEC"
 
   if [[ "$IS_WINDOWS_BASH" -eq 1 ]]; then
     PYTHON_CFG_BIN="$("${HOST_PY_CMD[@]}" -c "import os, sys; print(os.path.abspath(sys.executable))")"

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import html
@@ -295,8 +296,199 @@ def set_pin_sync_folder(folder: str) -> tuple[bool, str]:
     return True, f"Pins sync through {path / PIN_SYNC_SUBDIR}."
 
 
-def _read_pin_entries(path: Path) -> dict[str, dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Passphrase encryption of the shared folder
+# ---------------------------------------------------------------------------
+# With a passphrase, everything this plugin writes to the shared folder is encrypted with AES-256-GCM: chat
+# databases, brain files, annotations, titles and device names in manifests, and the pin files. A key comes
+# from the passphrase through scrypt with the folder's salt (session-usage-crypto.json, which also holds a
+# sealed check value to tell a wrong passphrase). Each device keeps only the derived key, in plugin data.
+# Left readable: chat ids, update times and the hash of each chat's rows.
+
+CRYPTO_FILE = "session-usage-crypto.json"
+_ENC_MAGIC = b"SUENC1\n"
+_SCRYPT = {"n": 2**16, "r": 8, "p": 1}
+_CRYPTO_CHECK = b"session-usage pin sync"
+
+
+class PassphraseNeeded(Exception):
+    """The shared folder is encrypted and this device has no (current) key for it."""
+
+
+def _pin_sync_key_path() -> Path:
+    return _DATA_DIR / "pin_sync_key.json"
+
+
+def _aesgcm(key: bytes):
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as exc:
+        raise RuntimeError(
+            "Encryption needs the Python package 'cryptography'. Run the plugin's install script again."
+        ) from exc
+    return AESGCM(key)
+
+
+class FolderCipher:
+    """Seals and opens files of one encrypted folder. The label (file name and chat id) is authenticated
+    too, so a file can't be passed off as another chat's or another file's."""
+
+    def __init__(self, key: bytes, key_id: str):
+        self.key_id = key_id
+        self._aes = _aesgcm(key)
+
+    def seal(self, data: bytes, label: str) -> bytes:
+        nonce = os.urandom(12)
+        return _ENC_MAGIC + nonce + self._aes.encrypt(nonce, data, label.encode())
+
+    def open(self, blob: bytes, label: str) -> bytes:
+        if not blob.startswith(_ENC_MAGIC) or len(blob) < len(_ENC_MAGIC) + 28:
+            raise ValueError("not an encrypted file")
+        start = len(_ENC_MAGIC)
+        try:
+            return self._aes.decrypt(blob[start:start + 12], blob[start + 12:], label.encode())
+        except Exception as exc:  # cryptography's InvalidTag: wrong key, or the file isn't complete yet
+            raise ValueError("can't decrypt") from exc
+
+    def seal_json(self, data: Any, label: str) -> str:
+        return base64.b64encode(self.seal(json.dumps(data, sort_keys=True).encode(), label)).decode()
+
+    def open_json(self, text: Any, label: str) -> Any:
+        return json.loads(self.open(base64.b64decode(str(text)), label))
+
+
+def _derive_key(passphrase: str, salt: bytes, params: dict[str, int]) -> bytes:
+    return hashlib.scrypt(
+        passphrase.encode("utf-8"), salt=salt, n=int(params["n"]), r=int(params["r"]), p=int(params["p"]),
+        maxmem=256 * 1024 * 1024, dklen=32,
+    )
+
+
+def _read_crypto_file(folder: Path) -> dict[str, Any] | None:
+    raw = _read_json(folder / CRYPTO_FILE)
+    if not isinstance(raw, dict) or not all(isinstance(raw.get(k), str) for k in ("salt", "check")):
+        return None
+    return raw
+
+
+def _crypto_key_id(crypto: dict[str, Any]) -> str:
+    return hashlib.sha256(f"{crypto['salt']}:{crypto['check']}".encode()).hexdigest()[:16]
+
+
+def _folder_cipher(folder: Path) -> FolderCipher | None:
+    """The cipher for an encrypted folder, None for a plain one. Raises PassphraseNeeded when this device
+    can't decrypt it, so nothing is read from or written to it in the clear."""
+    key_file = _read_json(_pin_sync_key_path())
+    key_file = key_file if isinstance(key_file, dict) and key_file.get("folder") == str(folder) else None
+    crypto_path = folder / CRYPTO_FILE
+    if not crypto_path.exists():
+        if key_file:
+            raise PassphraseNeeded(
+                f"{CRYPTO_FILE} is missing from the shared folder, so pins and chats aren't synced. "
+                "If encryption was removed on another device, set the passphrase again (Reset) or turn it off here."
+            )
+        return None
+    crypto = _read_crypto_file(folder)
+    if crypto is None:
+        raise RuntimeError(f"{CRYPTO_FILE} in the shared folder can't be read yet (still syncing?).")
+    if not key_file:
+        raise PassphraseNeeded("This folder is encrypted. Enter its passphrase to sync on this device.")
+    cipher = FolderCipher(base64.b64decode(key_file["key"]), _crypto_key_id(crypto))
+    try:
+        cipher.open(base64.b64decode(crypto["check"]), "check")
+    except ValueError:
+        raise PassphraseNeeded("The passphrase was changed on another device. Enter the new one.") from None
+    return cipher
+
+
+def _save_key(folder: Path, key: bytes, key_id: str) -> None:
+    path = _pin_sync_key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"folder": str(folder), "key_id": key_id, "key": base64.b64encode(key).decode()}, fh)
+    os.replace(tmp, path)
+
+
+def _wipe_shared_copies(folder: Path) -> None:
+    """Delete every copy this plugin keeps in the folder (chats, pin files). Devices upload theirs again."""
+    for sub, pattern in ((CHAT_SYNC_SUBDIR, "*"), (PIN_SYNC_SUBDIR, "*.json")):
+        base = folder / sub
+        if base.is_dir():
+            for item in base.glob(pattern):
+                if _UUID_RE.match(item.stem if item.is_file() else item.name):
+                    _remove_target(item)
+
+
+def set_pin_sync_passphrase(passphrase: str, reset: bool = False) -> tuple[bool, str]:
+    """Unlock an encrypted folder on this device, or (first time, or reset) encrypt it with a passphrase.
+    A reset with no passphrase removes encryption. Encrypting or resetting deletes the copies already in the
+    folder (the old ones can't be read with the new key); each device uploads its pinned chats again."""
+    config = load_pin_sync_config()
+    if not config["folder"]:
+        return False, "Turn pin sync on first: pick the shared folder."
+    folder = Path(config["folder"])
+    passphrase = passphrase or ""
+    with _PIN_SYNC_LOCK:
+        try:
+            if not folder.is_dir():
+                return False, f"Shared folder not found: {folder}."
+            crypto = _read_crypto_file(folder)
+            if crypto and not reset:
+                if not passphrase:
+                    return False, "Enter the folder's passphrase."
+                key = _derive_key(passphrase, base64.b64decode(crypto["salt"]), crypto.get("scrypt") or _SCRYPT)
+                cipher = FolderCipher(key, _crypto_key_id(crypto))
+                try:
+                    cipher.open(base64.b64decode(crypto["check"]), "check")
+                except ValueError:
+                    return False, "Wrong passphrase."
+                _save_key(folder, key, cipher.key_id)
+                return True, "Unlocked: pins and chats sync encrypted on this device."
+            if (folder / CRYPTO_FILE).exists() and not reset:
+                return False, f"{CRYPTO_FILE} in the shared folder can't be read yet (still syncing?). Try again."
+            if not passphrase:
+                if not reset:
+                    return False, "Enter a passphrase."
+                (folder / CRYPTO_FILE).unlink(missing_ok=True)
+                _pin_sync_key_path().unlink(missing_ok=True)
+                _wipe_shared_copies(folder)
+                return True, "Encryption removed. Pinned chats are uploaded again without encryption."
+            if len(passphrase) < 8:
+                return False, "Use a passphrase of at least 8 characters."
+            salt = os.urandom(16)
+            key = _derive_key(passphrase, salt, _SCRYPT)
+            cipher = FolderCipher(key, "")
+            crypto = {
+                "version": 1,
+                "scrypt": _SCRYPT,
+                "salt": base64.b64encode(salt).decode(),
+                "check": base64.b64encode(cipher.seal(_CRYPTO_CHECK, "check")).decode(),
+            }
+            # The new key file goes first: other devices stop syncing at once instead of writing old-key copies.
+            _write_json_atomic(folder / CRYPTO_FILE, crypto)
+            _save_key(folder, key, _crypto_key_id(crypto))
+            _wipe_shared_copies(folder)
+        except OSError as exc:
+            return False, _folder_error(str(folder), exc)
+        except RuntimeError as exc:
+            return False, str(exc)
+    return True, (
+        "Encrypted with the passphrase. Copies already in the folder were deleted and are uploaded again "
+        "encrypted; enter the same passphrase on your other devices."
+    )
+
+
+def _read_pin_entries(path: Path, cipher: FolderCipher | None = None) -> dict[str, dict[str, Any]]:
     raw = _read_json(path)
+    if isinstance(raw, dict) and raw.get("encrypted"):
+        if cipher is None:
+            return {}
+        try:
+            raw = cipher.open_json(raw.get("data"), f"pins/{path.stem}")
+        except (ValueError, TypeError):
+            return {}  # not complete yet
     pins = raw.get("pins") if isinstance(raw, dict) else None
     if not isinstance(pins, dict):
         return {}
@@ -374,7 +566,9 @@ def pin_sync_status() -> dict[str, Any]:
     config = load_pin_sync_config()
     status: dict[str, Any] = {"enabled": bool(config["folder"]), "folder": config["folder"], "device_name": config["device_name"]}
     if config["folder"] and _LAST_PIN_SYNC.get("folder_synced") == config["folder"]:
-        status.update({k: v for k, v in _LAST_PIN_SYNC.items() if k in ("ok", "message", "synced_at", "devices", "chats")})
+        status.update(
+            {k: v for k, v in _LAST_PIN_SYNC.items() if k in ("ok", "message", "synced_at", "devices", "chats", "encryption")}
+        )
         if _LAST_PIN_SYNC_CHANGE.get("folder") == config["folder"]:
             status["last_change"] = {"text": _LAST_PIN_SYNC_CHANGE["text"], "at": _LAST_PIN_SYNC_CHANGE["at"]}
     elif config["folder"]:
@@ -411,6 +605,13 @@ def _sync_pins() -> dict[str, Any]:
     if not sync_dir.is_dir():
         status.update(ok=False, message=f"Shared folder not found: {config['folder']}.")
         return status
+    try:
+        cipher = _folder_cipher(Path(config["folder"]))
+    except PassphraseNeeded as exc:
+        status.update(ok=False, encryption="locked", message=str(exc))
+        return status
+    status["encryption"] = "on" if cipher else "off"
+    key_id = cipher.key_id if cipher else ""
     meta = fetch_conversation_metadata(strict=True)
     if meta is None:
         status.update(ok=False, message="Antigravity didn't respond, so pins weren't synced. Try Refresh.")
@@ -419,14 +620,14 @@ def _sync_pins() -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     own_path = sync_dir / f"{config['device_id']}.json"
-    own = _read_pin_entries(own_path)
+    own = _read_pin_entries(own_path, cipher)
     own_changed = False
 
     # Newest entry per conversation across every device's file (this one included).
     newest: dict[str, dict[str, Any]] = {}
     others = [p for p in sync_dir.glob("*.json") if p != own_path and _UUID_RE.match(p.stem)]
     devices = 1 + sum(1 for p in others if isinstance(_read_json(p), dict))
-    for entries in [own, *(_read_pin_entries(p) for p in others)]:
+    for entries in [own, *(_read_pin_entries(p, cipher) for p in others)]:
         for cid, entry in entries.items():
             if cid not in newest or _parse_iso(entry["updated_at"]) > _parse_iso(newest[cid]["updated_at"]):
                 newest[cid] = entry
@@ -434,7 +635,8 @@ def _sync_pins() -> dict[str, Any]:
     # What was pinned here at the last sync with this folder. Turning sync off and on again with the same
     # folder keeps it, so pins changed while sync was off are still shared; another folder starts afresh.
     state = _read_json(_pin_sync_state_path())
-    state = state if isinstance(state, dict) and state.get("folder") == config["folder"] else {}
+    # A new passphrase emptied the folder: start afresh, so this device shares its pins again.
+    state = state if isinstance(state, dict) and state.get("folder") == config["folder"] and state.get("key_id", "") == key_id else {}
     last_seen = state.get("pinned") if isinstance(state.get("pinned"), dict) else {}
     fallback_pins = load_pins()
     current: dict[str, bool] = {}
@@ -476,9 +678,15 @@ def _sync_pins() -> dict[str, Any]:
         own_changed = True
 
     try:
-        if own_changed or not own_path.exists():
-            _write_json_atomic(own_path, {"device": config["device_name"], "pins": own})
-        _write_json_atomic(_pin_sync_state_path(), {"folder": config["folder"], "pinned": current}, only_if_changed=True)
+        own_data = {"device": config["device_name"], "pins": own}
+        if cipher:
+            own_data = {"encrypted": 1, "data": cipher.seal_json(own_data, f"pins/{own_path.stem}")}
+        stored = _read_json(own_path)
+        if own_changed or not isinstance(stored, dict) or bool(stored.get("encrypted")) != bool(cipher):
+            _write_json_atomic(own_path, own_data)
+        _write_json_atomic(
+            _pin_sync_state_path(), {"folder": config["folder"], "key_id": key_id, "pinned": current}, only_if_changed=True
+        )
     except OSError as exc:
         status.update(ok=False, message=f"Couldn't write to the shared folder: {exc}")
         return status
@@ -491,7 +699,7 @@ def _sync_pins() -> dict[str, Any]:
             entries[cid] = entry
     pinned_now = {cid: e["pinned"] for cid, e in entries.items()}
     pinned_now.update(current)
-    chats = sync_pinned_chats(Path(config["folder"]), meta, pinned_now, entries, config["device_name"])
+    chats = sync_pinned_chats(Path(config["folder"]), meta, pinned_now, entries, config["device_name"], cipher)
 
     message = f"Synced with {devices} device{'s' if devices != 1 else ''}."
     if applied:
@@ -601,49 +809,78 @@ def _unzip_dir(src: Path, folder: Path) -> None:
         os.replace(tmp, folder)
 
 
-def _read_chat_manifest(chat_dir: Path) -> dict[str, Any] | None:
+def _chat_file(name: str, cipher: FolderCipher | None) -> str:
+    return f"{name}.enc" if cipher else name
+
+
+def _read_chat_manifest(chat_dir: Path, cipher: FolderCipher | None = None) -> dict[str, Any] | None:
+    """A chat copy's manifest, with title and device opened when encrypted; None if it can't be used (yet)."""
     raw = _read_json(chat_dir / "manifest.json")
     if not isinstance(raw, dict) or not isinstance(raw.get("db_hash"), str):
         return None
-    if not (chat_dir / "conversation.db").is_file():
+    if bool(raw.get("encrypted")) != bool(cipher):
+        return None  # written before encryption was turned on or off: not readable here
+    if cipher:
+        try:
+            raw = {**raw, **cipher.open_json(raw.get("info"), f"{chat_dir.name}/manifest")}
+        except (ValueError, TypeError):
+            return None
+    if not (chat_dir / _chat_file("conversation.db", cipher)).is_file():
         return None
     return raw
 
 
-def _export_chat(cid: str, paths: dict[str, Path], chat_dir: Path, db_hash: str, title: str, device: str) -> None:
-    """Copy one chat into the shared folder; manifest.json goes last, so a half-written copy is never read."""
+def _export_chat(
+    cid: str, paths: dict[str, Path], chat_dir: Path, db_hash: str, title: str, device: str,
+    cipher: FolderCipher | None = None,
+) -> None:
+    """Copy one chat into the shared folder (sealed with the folder's key, if any); manifest.json goes last,
+    so a half-written copy is never read."""
     chat_dir.mkdir(parents=True, exist_ok=True)
-    tmp_db = chat_dir / ".conversation.db.tmp"
-    tmp_zip = chat_dir / ".brain.zip.tmp"
-    tmp_ann = chat_dir / ".annotations.pbtxt.tmp"
     local_db = _DATA_DIR / "tmp" / f"{cid}.db"
+    local_zip = _DATA_DIR / "tmp" / f"{cid}.zip"
+    names = ("conversation.db", "brain.zip", "annotations.pbtxt")
+    tmps = {n: chat_dir / f".{_chat_file(n, cipher)}.tmp" for n in names}
     try:
         # SQLite works on a local file only: synced drives (Google Drive's G:, rclone) may not lock properly.
         local_db.parent.mkdir(parents=True, exist_ok=True)
         if local_db.exists():
             local_db.unlink()
         _sqlite_backup(paths["db"], local_db)
-        shutil.copyfile(local_db, tmp_db)
-        _zip_dir(paths["brain"], tmp_zip)
-        tmp_ann.write_bytes(paths["annotations"].read_bytes() if paths["annotations"].is_file() else b"")
-        os.replace(tmp_db, chat_dir / "conversation.db")
-        os.replace(tmp_zip, chat_dir / "brain.zip")
-        os.replace(tmp_ann, chat_dir / "annotations.pbtxt")
+        _zip_dir(paths["brain"], local_zip)
+        contents = {
+            "conversation.db": local_db.read_bytes(),
+            "brain.zip": local_zip.read_bytes(),
+            "annotations.pbtxt": paths["annotations"].read_bytes() if paths["annotations"].is_file() else b"",
+        }
+        for name in names:
+            data = cipher.seal(contents[name], f"{cid}/{name}") if cipher else contents[name]
+            tmps[name].write_bytes(data)
+        for name in names:
+            os.replace(tmps[name], chat_dir / _chat_file(name, cipher))
+            # The other format's file is a leftover from before encryption was turned on or off.
+            stale = chat_dir / (name if cipher else f"{name}.enc")
+            if stale.exists():
+                _remove_target(stale)
     finally:
-        for tmp in (tmp_db, tmp_zip, tmp_ann, local_db):
+        for tmp in (*tmps.values(), local_db, local_zip):
             if tmp.exists():
                 tmp.unlink()
-    _write_json_atomic(
-        chat_dir / "manifest.json",
-        {"id": cid, "title": title, "db_hash": db_hash, "device": device, "updated_at": datetime.now(timezone.utc).isoformat()},
-    )
+    manifest: dict[str, Any] = {"id": cid, "db_hash": db_hash, "updated_at": datetime.now(timezone.utc).isoformat()}
+    if cipher:
+        manifest.update(encrypted=1, info=cipher.seal_json({"title": title, "device": device}, f"{cid}/manifest"))
+    else:
+        manifest.update(title=title, device=device)
+    _write_json_atomic(chat_dir / "manifest.json", manifest)
 
 
 class ChatNotReady(Exception):
     """The shared folder doesn't hold the whole copy yet (its files arrive one by one); try again later."""
 
 
-def _import_chat(cid: str, chat_dir: Path, manifest: dict[str, Any], replace: bool = False) -> None:
+def _import_chat(
+    cid: str, chat_dir: Path, manifest: dict[str, Any], replace: bool = False, cipher: FolderCipher | None = None
+) -> None:
     """Put a chat from the shared folder into Antigravity's data dir.
 
     Everything is staged next to the data first. Antigravity keeps an opened chat in memory and never rereads
@@ -657,7 +894,17 @@ def _import_chat(cid: str, chat_dir: Path, manifest: dict[str, Any], replace: bo
     try:
         # Copy the file as is (SQLite only ever opens the local copy), then make sure it is the version the
         # manifest names: a synced drive may deliver the new manifest before the new database.
-        shutil.copyfile(chat_dir / "conversation.db", stage / "conversation.db")
+        def fetch(name: str, dst: Path) -> None:
+            src = chat_dir / _chat_file(name, cipher)
+            if not cipher:
+                shutil.copyfile(src, dst)
+                return
+            try:
+                dst.write_bytes(cipher.open(src.read_bytes(), f"{cid}/{name}"))
+            except ValueError as exc:  # the key was checked this round: the file is still arriving
+                raise ChatNotReady(f"the copy isn't complete yet ({exc})") from exc
+
+        fetch("conversation.db", stage / "conversation.db")
         try:
             staged = _db_rows_hash(stage / "conversation.db")
         except sqlite3.Error as exc:
@@ -666,11 +913,13 @@ def _import_chat(cid: str, chat_dir: Path, manifest: dict[str, Any], replace: bo
             _CHAT_HASH_CACHE.pop(str(stage / "conversation.db"), None)
         if staged != manifest.get("db_hash"):
             raise ChatNotReady("the copy isn't complete yet")
-        if (chat_dir / "brain.zip").is_file():
-            _unzip_dir(chat_dir / "brain.zip", stage / "brain")
-        ann = chat_dir / "annotations.pbtxt"
-        if ann.is_file() and ann.stat().st_size:
-            (stage / "annotations.pbtxt").write_bytes(ann.read_bytes())
+        if (chat_dir / _chat_file("brain.zip", cipher)).is_file():
+            fetch("brain.zip", stage / "brain.zip")
+            _unzip_dir(stage / "brain.zip", stage / "brain")
+        if (chat_dir / _chat_file("annotations.pbtxt", cipher)).is_file():
+            fetch("annotations.pbtxt", stage / "annotations.pbtxt")
+            if not (stage / "annotations.pbtxt").stat().st_size:
+                (stage / "annotations.pbtxt").unlink()
 
         if replace:
             if _call_conversation_service("DeleteConversation", {"conversationId": cid}, timeout=5.0) is None:
@@ -709,6 +958,7 @@ def sync_pinned_chats(
     pinned: dict[str, bool],
     entries: dict[str, dict[str, Any]],
     device: str,
+    cipher: FolderCipher | None = None,
 ) -> dict[str, Any]:
     """Copy pinned chats to the shared folder, import the ones this device lacks, delete unpinned ones."""
     result: dict[str, Any] = {"exported": [], "imported": [], "deleted": [], "diverged": [], "errors": [], "message": ""}
@@ -723,7 +973,10 @@ def sync_pinned_chats(
         result["message"] = f"Couldn't use {base}: {exc}"
         return result
     state = _read_json(_chat_sync_state_path())
-    state = state if isinstance(state, dict) and state.get("folder") == str(folder) else {"folder": str(folder)}
+    key_id = cipher.key_id if cipher else ""
+    # Another folder, or a new passphrase (which empties the folder): start afresh, uploading pinned chats again.
+    if not (isinstance(state, dict) and state.get("folder") == str(folder) and state.get("key_id", "") == key_id):
+        state = {"folder": str(folder), "key_id": key_id}
     seen: dict[str, str] = state.get("chats") if isinstance(state.get("chats"), dict) else {}
 
     remote_ids = {p.name for p in base.iterdir() if p.is_dir() and _UUID_RE.match(p.name)}
@@ -734,7 +987,7 @@ def sync_pinned_chats(
         title = info.get("title") or cid[:8]
         last = seen.get(cid)
         try:
-            manifest = _read_chat_manifest(chat_dir)
+            manifest = _read_chat_manifest(chat_dir, cipher)
             remote = manifest["db_hash"] if manifest else None
             if not pinned.get(cid, False):
                 # Its copy leaves the folder only for an unpin recorded after the copy was made: the folder
@@ -752,7 +1005,7 @@ def sync_pinned_chats(
             if paths is None:
                 # Not here: download it, unless it was here before (deleted on this device on purpose).
                 if manifest and last is None:
-                    _import_chat(cid, chat_dir, manifest)
+                    _import_chat(cid, chat_dir, manifest, cipher=cipher)
                     seen[cid] = remote
                     result["imported"].append(manifest.get("title") or title)
                     states[cid] = "synced"
@@ -767,7 +1020,7 @@ def sync_pinned_chats(
             elif remote is None or (remote == last and local != last):
                 # Changed only here (or not in the folder yet): wait until the chat is idle, then copy it up.
                 if info.get("run_state", "RUN_STATE_IDLE") in ("RUN_STATE_IDLE", ""):
-                    _export_chat(cid, paths, chat_dir, local, title, device)
+                    _export_chat(cid, paths, chat_dir, local, title, device, cipher)
                     seen[cid] = local
                     result["exported"].append(title)
                     states[cid] = "synced"
@@ -777,7 +1030,7 @@ def sync_pinned_chats(
                 seen.pop(cid, None)
                 state["chats"] = seen
                 _write_json_atomic(_chat_sync_state_path(), state)
-                _import_chat(cid, chat_dir, manifest, replace=True)
+                _import_chat(cid, chat_dir, manifest, replace=True, cipher=cipher)
                 _CHAT_HASH_CACHE.pop(str(paths["db"]), None)
                 seen[cid] = remote
                 result["imported"].append(title)
@@ -3556,6 +3809,30 @@ def set_pin_sync_folder_tool(folder: str = "", selected_conversation_id: str | N
     )
 
 
+@mcp.tool(
+    name="app_set_pin_sync_passphrase",
+    title="Pin Sync Passphrase",
+    description=(
+        "Dashboard-only: unlock the encrypted shared folder on this device, or encrypt it with a passphrase "
+        "(reset: start over with a new passphrase; reset with an empty passphrase removes encryption)."
+    ),
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_set_pin_sync_passphrase(
+    passphrase: str = "", reset: bool = False, selected_conversation_id: str | None = None
+) -> CallToolResult:
+    ok, message = set_pin_sync_passphrase(passphrase, reset=reset)
+    if ok:
+        request_pin_sync()
+    payload = build_dashboard_payload(selected_conversation_id)
+    payload["pin_sync_result"] = {"ok": ok, "message": message}
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        structuredContent=payload,
+        isError=not ok,
+    )
+
+
 def main() -> None:
     global _DATA_DIR
     parser = argparse.ArgumentParser(description="Session Usage & Telemetry MCP server")
@@ -3565,9 +3842,24 @@ def main() -> None:
         metavar="PATH",
         help="Set the shared pin sync folder ('' turns sync off), print the result and exit (used by setup-pin-sync scripts).",
     )
+    parser.add_argument(
+        "--set-pin-sync-passphrase",
+        action="store_true",
+        help="Unlock or encrypt the shared folder with a passphrase, asked for on the terminal (or read from stdin).",
+    )
+    parser.add_argument("--reset", action="store_true", help="With --set-pin-sync-passphrase: start over with a new passphrase.")
     args, _ = parser.parse_known_args()
     if args.data_dir:
         _DATA_DIR = Path(args.data_dir)
+    if args.set_pin_sync_passphrase:
+        if sys.stdin.isatty():
+            import getpass
+            secret = getpass.getpass("Pin sync passphrase (empty with --reset removes encryption): ")
+        else:
+            secret = sys.stdin.readline().rstrip("\r\n")
+        ok, message = set_pin_sync_passphrase(secret, reset=args.reset)
+        print(message)
+        sys.exit(0 if ok else 1)
     if args.set_pin_sync_folder is not None:
         ok, message = set_pin_sync_folder(args.set_pin_sync_folder)
         print(message)

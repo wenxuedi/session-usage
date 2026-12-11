@@ -357,6 +357,8 @@ container holding the app. Specify either width or maxWidth, and either height o
   let KEEP_ACTIVE = true;
   let SYNC_OPEN = false;      // pin sync folder panel
   let SYNC_DRAFT = null;      // folder typed in the panel, not saved yet
+  let PASS_DRAFT = "";        // passphrase being typed (memory only; cleared once used)
+  let PASS_CONFIRM = null;    // "reset" | "remove": that button was clicked once and waits for a second click
   let SYNC_WAIT_SINCE = 0;    // when a pin was changed here; tell the user once that change is synced
   let SYNC_TIMER = null;      // checks back while a pin change is syncing
   let SYNC_WAIT_SEEN = false; // the server reported that pin change as syncing
@@ -404,7 +406,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     if (!root) return;
     if (!DATA) { root.innerHTML = '<div class="loading">Loading sessions…</div>'; return; }
 
-    const focusId = document.activeElement && ["searchInput", "pickSearch", "syncFolderInput"].includes(document.activeElement.id) ? document.activeElement.id : null;
+    const focusId = document.activeElement && ["searchInput", "pickSearch", "syncFolderInput", "syncPassInput"].includes(document.activeElement.id) ? document.activeElement.id : null;
     const focused = !!focusId;
     const caret = focused ? document.activeElement.selectionStart : 0;
     const scroll = root.scrollTop;
@@ -503,6 +505,7 @@ container holding the app. Specify either width or maxWidth, and either height o
   }
   function syncLabel() {
     const ps = DATA.pin_sync || {};
+    if (ps.encryption === "locked") return "Locked";
     if (ps.syncing) return "Syncing…";
     if (ps.ok === false) return "Sync failed";
     return ps.synced_at ? `Synced ${relTime(ps.synced_at)}` : "";
@@ -513,6 +516,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     const label = ps.enabled ? syncLabel() : "";
     if (!label) return "";
     const lines = [];
+    if (ps.encryption === "on") lines.push("Encrypted with a passphrase");
     if (ps.synced_at) lines.push(`Last sync: ${fmtTime(ps.synced_at)}`);
     if (ps.message) lines.push(ps.message);
     if (ps.last_change) lines.push(`Last change (${fmtTime(ps.last_change.at)}): ${ps.last_change.text}`);
@@ -585,8 +589,37 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${ps.enabled ? `<button id="stopSyncBtn" class="link-btn danger" ${BUSY ? "disabled" : ""}>Turn off</button>` : ""}
         <button id="closeSyncBtn" class="link-btn">Close</button>
       </div>
+      ${ps.enabled ? renderPassphrase(ps) : ""}
       <div class="sync-help ${ps.enabled && ps.ok === false ? "err" : ""}">${ps.enabled && ps.synced_at ? `Last sync ${esc(fmtTime(ps.synced_at))}. ` : ""}${ps.enabled && ps.message ? esc(ps.message) + " " : ""}${ps.enabled && ps.last_change ? `Last change (${esc(fmtTime(ps.last_change.at))}): ${esc(ps.last_change.text)} ` : ""}Pick the same folder on each device. Pinned chats are copied to the folder, and unpinning removes the copy.</div>
     `;
+  }
+
+  // Passphrase row of the sync panel: unlock a locked folder, encrypt a plain one, or change/remove encryption.
+  function renderPassphrase(ps) {
+    const enc = ps.encryption;
+    const confirm = (action, label) => PASS_CONFIRM === action ? "Click again to confirm" : label;
+    const pass = `<input id="syncPassInput" type="password" autocomplete="new-password" spellcheck="false" value="${esc(PASS_DRAFT)}"
+      placeholder="${enc === "locked" ? "The folder's passphrase" : enc === "on" ? "New passphrase (8+ characters)" : "Passphrase (8+ characters)"}">`;
+    let buttons, help;
+    if (enc === "locked") {
+      buttons = `<button id="unlockBtn" class="link-btn" ${BUSY || !PASS_DRAFT ? "disabled" : ""}>Unlock</button>
+        <button id="resetPassBtn" class="link-btn danger" ${BUSY || PASS_DRAFT.length < 8 ? "disabled" : ""} title="Forgot it? Start over with this passphrase">${confirm("reset", "Reset")}</button>`;
+      help = "Enter the passphrase set on your other device. Forgot it? Type a new one and Reset: the encrypted copies in the folder are deleted, and every device uploads its pinned chats again once it has the new passphrase.";
+    } else if (enc === "on") {
+      buttons = `<button id="resetPassBtn" class="link-btn" ${BUSY || PASS_DRAFT.length < 8 ? "disabled" : ""}>${confirm("reset", "Change")}</button>
+        <button id="removePassBtn" class="link-btn danger" ${BUSY ? "disabled" : ""}>${confirm("remove", "Remove encryption")}</button>`;
+      help = "Pins and chats in the folder are encrypted. Changing the passphrase or removing encryption deletes the copies in the folder; each device uploads again (with the new passphrase entered there).";
+    } else {
+      buttons = `<button id="encryptBtn" class="link-btn" ${BUSY || PASS_DRAFT.length < 8 ? "disabled" : ""}>Encrypt</button>`;
+      help = "Encrypt what is synced through the folder (chats, titles, pins) with a passphrase, so the drive only holds data nobody can read without it. Copies already in the folder are deleted and uploaded again encrypted; enter the same passphrase on each device. A forgotten passphrase can't be recovered.";
+    }
+    return `
+      <div class="notice sync pass">
+        <span>${enc === "on" ? "Encrypted" : enc === "locked" ? "Passphrase" : "Encrypt"}</span>
+        ${pass}
+        ${buttons}
+      </div>
+      <div class="sync-help">${esc(help)}</div>`;
   }
 
   // Which export buttons have something to export in this chat (the server counts it); enabled if unknown.
@@ -824,7 +857,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     const on =(id, ev, fn) => { const el = document.getElementById(id); if (el) el[ev] = fn; };
 
     on("refreshBtn", "onclick", () => loadDashboard(DATA.selected_session?.conversation_id));
-    const toggleSync = () => { SYNC_OPEN = !SYNC_OPEN; SYNC_DRAFT = null; render(); };
+    const toggleSync = () => { SYNC_OPEN = !SYNC_OPEN; SYNC_DRAFT = null; PASS_DRAFT = ""; PASS_CONFIRM = null; render(); };
     on("syncBtn", "onclick", toggleSync);
     on("syncState", "onclick", toggleSync);
     on("openSyncBtn", "onclick", toggleSync);
@@ -842,6 +875,38 @@ container holding the app. Specify either width or maxWidth, and either height o
       render();
     };
     on("saveSyncBtn", "onclick", () => saveSync(SYNC_DRAFT ?? DATA.pin_sync?.folder ?? ""));
+    on("stopSyncBtn", "onclick", () => saveSync(""));
+    const savePass = async (reset, passphrase) => {
+      PASS_CONFIRM = null;
+      const res = await callTool("app_set_pin_sync_passphrase", { passphrase, reset, selected_conversation_id: DATA.selected_session?.conversation_id });
+      const r = res && res.structuredContent && res.structuredContent.pin_sync_result;
+      if (r) { NOTICE = { ok: r.ok, message: r.message }; if (r.ok) PASS_DRAFT = ""; }
+      render();
+    };
+    // Deleting the folder's copies takes a second click.
+    const confirmed = action => {
+      if (PASS_CONFIRM === action) return true;
+      PASS_CONFIRM = action; render(); return false;
+    };
+    on("syncPassInput", "oninput", e => {
+      PASS_DRAFT = e.target.value;
+      if (PASS_CONFIRM === "reset") PASS_CONFIRM = null;
+      for (const [id, min] of [["unlockBtn", 1], ["encryptBtn", 8], ["resetPassBtn", 8]]) {
+        const b = document.getElementById(id);
+        if (b) { b.disabled = BUSY || PASS_DRAFT.length < min; if (id === "resetPassBtn") b.textContent = DATA.pin_sync?.encryption === "on" ? "Change" : "Reset"; }
+      }
+    });
+    on("syncPassInput", "onkeydown", e => {
+      if (e.key === "Escape") { e.stopPropagation(); PASS_DRAFT = ""; toggleSync(); }
+      if (e.key !== "Enter" || BUSY) return;
+      const enc = DATA.pin_sync?.encryption;
+      if (enc === "locked" && PASS_DRAFT) savePass(false, PASS_DRAFT);
+      else if (enc !== "on" && enc !== "locked" && PASS_DRAFT.length >= 8) savePass(false, PASS_DRAFT);
+    });
+    on("unlockBtn", "onclick", () => savePass(false, PASS_DRAFT));
+    on("encryptBtn", "onclick", () => savePass(false, PASS_DRAFT));
+    on("resetPassBtn", "onclick", () => { if (confirmed("reset")) savePass(true, PASS_DRAFT); });
+    on("removePassBtn", "onclick", () => { if (confirmed("remove")) savePass(true, ""); });
     on("syncFolderInput", "onkeydown", e => {
       if (e.key === "Enter" && !BUSY && e.target.value.trim()) saveSync(e.target.value);
       if (e.key === "Escape") { e.stopPropagation(); toggleSync(); }
