@@ -126,6 +126,16 @@
   .link-btn { border: 0; background: transparent; padding: 4px 6px; font-size: 13px; font-weight: 500; color: var(--muted); white-space: nowrap; }
   .link-btn:hover:not(:disabled) { color: var(--fg); }
   .link-btn.danger { color: var(--danger); }
+  #syncBtn.on { color: var(--accent-fg); }
+  .notice.sync input { color: var(--fg); }
+  .sync-help { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .sync-help.err { color: var(--danger); }
+  .sync-state { border: 0; background: transparent; padding: 4px 2px; font-size: 12px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+  .sync-state:hover { color: var(--fg); }
+  .sync-state.err { color: var(--danger); }
+  .sync-badge { flex-shrink: 0; display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .sync-badge.warn { color: var(--warn); }
+  .sync-badge.err { color: var(--danger); }
 
   /* Hero */
   .hero { display: flex; align-items: flex-end; gap: 64px; padding: 44px 0 36px; flex-wrap: wrap; }
@@ -324,6 +334,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     return `<span class="ico"><svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
   }
   const ICON = {
+    cloudCheck: (s = 13) => icon('<path d="M11 18.004h-4.343c-2.572 -.004 -4.657 -2.011 -4.657 -4.487c0 -2.475 2.085 -4.482 4.657 -4.482c.393 -1.762 1.794 -3.2 3.675 -3.773c1.88 -.572 3.956 -.193 5.444 1c1.488 1.19 2.162 3.007 1.77 4.769h.99c1.388 0 2.585 .82 3.138 2.007"/><path d="M15 19l2 2l4 -4"/>', s),
     refresh: (s = 16) => icon('<path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/>', s),
     download: (s = 15) => icon('<path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/>', s, 2),
     trash: (s = 15) => icon('<path d="M4 7l16 0"/><path d="M10 11l0 6"/><path d="M14 11l0 6"/><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12"/><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3"/>', s),
@@ -332,6 +343,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     table: (s = 15) => icon('<path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14z"/><path d="M3 10h18"/><path d="M10 3v18"/>', s),
     diagram: (s = 15) => icon('<path d="M3 4h6v5h-6z"/><path d="M15 15h6v5h-6z"/><path d="M15 4h6v5h-6z"/><path d="M6 9v3a1 1 0 0 0 1 1h11v2"/><path d="M18 9v6"/>', s),
     search: (s = 15) => icon('<path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/>', s, 2),
+    cloud: (s = 16) => icon('<path d="M6.657 18c-2.572 0 -4.657 -2.007 -4.657 -4.483c0 -2.475 2.085 -4.482 4.657 -4.482c.393 -1.762 1.794 -3.2 3.675 -3.773c1.88 -.572 3.956 -.193 5.444 1c1.488 1.19 2.162 3.007 1.77 4.769h.99c1.913 0 3.464 1.56 3.464 3.486c0 1.927 -1.551 3.487 -3.465 3.487h-11.878"/>', s),
   };
 
   const WARN_PCT = 85;
@@ -343,6 +355,11 @@ container holding the app. Specify either width or maxWidth, and either height o
   let DELETE_TARGET = null;   // session summary to delete
   let DELETE_ALL = null;      // session summaries listed when "Delete all" was pressed
   let KEEP_ACTIVE = true;
+  let SYNC_OPEN = false;      // pin sync folder panel
+  let SYNC_DRAFT = null;      // folder typed in the panel, not saved yet
+  let SYNC_WAIT_SINCE = 0;    // when a pin was changed here; tell the user once that change is synced
+  let SYNC_TIMER = null;      // checks back while a pin change is syncing
+  let SYNC_WAIT_SEEN = false; // the server reported that pin change as syncing
   let PICK_OPEN = false;      // session picker dropdown
   let PICK_Q = "";            // text typed in the picker's search box
   let PICK_IDX = 0;           // highlighted row in the picker
@@ -387,7 +404,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     if (!root) return;
     if (!DATA) { root.innerHTML = '<div class="loading">Loading sessions…</div>'; return; }
 
-    const focusId = document.activeElement && ["searchInput", "pickSearch"].includes(document.activeElement.id) ? document.activeElement.id : null;
+    const focusId = document.activeElement && ["searchInput", "pickSearch", "syncFolderInput"].includes(document.activeElement.id) ? document.activeElement.id : null;
     const focused = !!focusId;
     const caret = focused ? document.activeElement.selectionStart : 0;
     const scroll = root.scrollTop;
@@ -398,8 +415,11 @@ container holding the app. Specify either width or maxWidth, and either height o
         <header class="top">
           <span class="top-title">Session Usage</span>
           <span class="spacer"></span>
+          ${syncStateChip()}
+          <button id="syncBtn" class="icon-btn ${DATA.pin_sync?.enabled ? "on" : ""}" title="${esc(syncTitle())}">${ICON.cloud()}</button>
           <button id="refreshBtn" class="icon-btn ${BUSY ? "spin" : ""}" title="Refresh (R)" ${BUSY ? "disabled" : ""}>${ICON.refresh()}</button>
         </header>
+        ${renderSync()}
         ${sel ? renderSession(sel) : '<div class="empty">No local Antigravity sessions found yet.</div>'}
         ${renderSessions()}
       </div>
@@ -408,6 +428,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     `;
     root.scrollTop = scroll;
     bindEvents();
+    watchSync();
     if (focused) {
       const el = document.getElementById(focusId);
       if (el) { el.focus(); el.setSelectionRange(caret, caret); }
@@ -433,6 +454,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       <div class="pick-item ${o.conversation_id === currentId ? "cur" : ""} ${i === PICK_IDX ? "hi" : ""}" role="option" data-pick="${esc(o.conversation_id)}" data-i="${i}">
         <span class="row-title" title="${esc(o.title)}">${esc(o.title)}</span>
         ${o.pinned ? '<span class="tag">Pinned</span>' : ""}
+        ${syncBadge(o)}
         ${o.workspace ? `<span class="pick-ws" title="${esc(o.workspace)}">${esc(o.workspace)}</span>` : ""}
       </div>`).join("");
   }
@@ -464,6 +486,126 @@ container holding the app. Specify either width or maxWidth, and either height o
     if (PICK_OPEN && !e.target.closest("#pickCombo")) { closePick(); render(); }
   });
 
+  // ---------- pin sync ----------
+  function syncTitle() {
+    const ps = DATA.pin_sync || {};
+    if (!ps.enabled) return "Sync pins between devices through a shared folder";
+    return `Pins sync through ${ps.folder}${ps.message ? " — " + ps.message : ""}`;
+  }
+
+  function relTime(iso) {
+    const t = new Date(iso).getTime();
+    if (!iso || isNaN(t)) return "";
+    const sec = Math.max(0, (Date.now() - t) / 1000);
+    if (sec < 45) return "just now";
+    if (sec < 3600) return `${Math.round(sec / 60)} min ago`;
+    return fmtTime(iso);
+  }
+  function syncLabel() {
+    const ps = DATA.pin_sync || {};
+    if (ps.syncing) return "Syncing…";
+    if (ps.ok === false) return "Sync failed";
+    return ps.synced_at ? `Synced ${relTime(ps.synced_at)}` : "";
+  }
+  // When the last sync ran and what it last changed, next to the sync button.
+  function syncStateChip() {
+    const ps = DATA.pin_sync || {};
+    const label = ps.enabled ? syncLabel() : "";
+    if (!label) return "";
+    const lines = [];
+    if (ps.synced_at) lines.push(`Last sync: ${fmtTime(ps.synced_at)}`);
+    if (ps.message) lines.push(ps.message);
+    if (ps.last_change) lines.push(`Last change (${fmtTime(ps.last_change.at)}): ${ps.last_change.text}`);
+    return `<button id="syncState" class="sync-state ${ps.ok === false && !ps.syncing ? "err" : ""}" title="${esc(lines.join("\n"))}">${esc(label)}</button>`;
+  }
+  // A pinned chat's copy in the shared folder, as of the last sync.
+  function syncBadge(s) {
+    const ps = DATA.pin_sync || {};
+    if (!ps.enabled || !s.pinned) return "";
+    const state = ps.chats && ps.chats.states ? ps.chats.states[s.conversation_id] : null;
+    const when = ps.synced_at ? ` (checked ${fmtTime(ps.synced_at)})` : "";
+    const B = {
+      synced: ["", `${ICON.cloudCheck()}Synced`, `This chat is in the shared folder${when}.`],
+      pending: ["", "Not synced yet", "It is copied to the shared folder once the chat stops running."],
+      waiting: ["", "Waiting for the folder", "The shared folder is still downloading this chat's latest copy."],
+      diverged: ["warn", "Not synced", "Continued on more than one device, so each keeps its own copy."],
+      error: ["err", "Sync failed", ps.message || "Couldn't copy this chat."],
+    };
+    const b = B[state] || (ps.syncing ? ["", "Syncing…", "Copying to the shared folder."] : null);
+    return b ? `<span class="sync-badge ${b[0]}" title="${esc(b[2])}">${b[1]}</span>` : "";
+  }
+
+  // While a pin change is syncing, check back every 1.5 s; once it is done, say what it changed.
+  function watchSync() {
+    const ps = (DATA && DATA.pin_sync) || {};
+    if (SYNC_TIMER || BUSY) return;  // BUSY: the pin is still being changed; DATA is from before it
+    if (SYNC_WAIT_SINCE && ps.syncing) SYNC_WAIT_SEEN = true;
+    if (!ps.syncing) {
+      const changed = !!(ps.last_change && new Date(ps.last_change.at).getTime() >= SYNC_WAIT_SINCE - 2000);
+      if (SYNC_WAIT_SINCE && ps.enabled && (SYNC_WAIT_SEEN || changed)) {
+        SYNC_WAIT_SINCE = 0; SYNC_WAIT_SEEN = false;
+        NOTICE = ps.ok === false
+          ? { ok: false, message: ps.message || "Pin sync failed." }
+          : { ok: true, message: `Synced to the shared folder. ${changed ? ps.last_change.text : ""}`.trim() };
+        render();
+      }
+      return;
+    }
+    SYNC_TIMER = setTimeout(() => {
+      const cid = DATA.selected_session?.conversation_id;
+      app.callServerTool({ name: "app_get_dashboard", arguments: cid ? { conversation_id: cid } : {} })
+        .then(res => {
+          SYNC_TIMER = null;
+          if (res && res.structuredContent && res.structuredContent.sessions && !BUSY && !DELETE_TARGET && !DELETE_ALL) {
+            DATA = res.structuredContent;
+            render();
+          } else watchSync();
+        })
+        .catch(() => { SYNC_TIMER = null; });
+    }, 1500);
+  }
+  setInterval(() => {
+    const el = document.getElementById("syncState");
+    if (el && DATA) el.textContent = syncLabel();
+  }, 30000);
+
+  // Folder panel when opened; otherwise speak up only when sync is on and something went wrong.
+  function renderSync() {
+    const ps = DATA.pin_sync || {};
+    if (!SYNC_OPEN) {
+      return ps.enabled && ps.ok === false ? `
+        <div class="notice err"><span style="flex:1">${esc(ps.message)}</span><button id="openSyncBtn" class="link-btn">Settings</button></div>` : "";
+    }
+    const value = SYNC_DRAFT ?? ps.folder ?? "";
+    return `
+      <div class="notice sync">
+        <span>Sync pins via</span>
+        <input id="syncFolderInput" type="text" placeholder="Full path of a synced folder (Google Drive, Dropbox, Syncthing…)" value="${esc(value)}" autocomplete="off" spellcheck="false">
+        <button id="saveSyncBtn" class="link-btn" ${BUSY || !value.trim() ? "disabled" : ""}>${ps.enabled ? "Save" : "Turn on"}</button>
+        ${ps.enabled ? `<button id="stopSyncBtn" class="link-btn danger" ${BUSY ? "disabled" : ""}>Turn off</button>` : ""}
+        <button id="closeSyncBtn" class="link-btn">Close</button>
+      </div>
+      <div class="sync-help ${ps.enabled && ps.ok === false ? "err" : ""}">${ps.enabled && ps.synced_at ? `Last sync ${esc(fmtTime(ps.synced_at))}. ` : ""}${ps.enabled && ps.message ? esc(ps.message) + " " : ""}${ps.enabled && ps.last_change ? `Last change (${esc(fmtTime(ps.last_change.at))}): ${esc(ps.last_change.text)} ` : ""}Pick the same folder on each device. Pinned chats are copied to the folder, and unpinning removes the copy.</div>
+    `;
+  }
+
+  // Which export buttons have something to export in this chat (the server counts it); enabled if unknown.
+  function exportState(s) {
+    const e = DATA.exportables && DATA.exportables.conversation_id === s.conversation_id ? DATA.exportables : null;
+    const md = !e || e.markdown, tables = !e || e.tables > 0, diagrams = !e || e.diagrams > 0;
+    const why = e && e.reason;
+    return {
+      md, tables, diagrams,
+      mdTitle: md ? "Export this conversation to a Markdown file" : (why || "Nothing to export yet: this chat has no questions or replies."),
+      tablesTitle: tables
+        ? `Export ${e ? plural(e.tables, "table") : "every table"} in this conversation to Excel (opens in Google Sheets too)`
+        : (why || "No tables in this chat."),
+      diagramsTitle: diagrams
+        ? `Save ${e ? plural(e.diagrams, "Mermaid diagram") : "every Mermaid diagram"} in this conversation as full-size PNG images`
+        : (why || "No Mermaid diagrams in this chat."),
+    };
+  }
+
   // With more than one exported file, open their folder instead of copying them.
   function manyFiles(exp) {
     return !!(exp && exp.paths && exp.paths.length > 1);
@@ -478,6 +620,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     const left = Math.max(0, limit - used);
     const warn = pct >= WARN_PCT;
     const exp = EXPORT_RESULT && EXPORT_RESULT.conversation_id === s.conversation_id ? EXPORT_RESULT : null;
+    const ex = exportState(s);
 
     return `
       <section class="bar">
@@ -490,9 +633,9 @@ container holding the app. Specify either width or maxWidth, and either height o
             </div>` : ""}
         </div>
         <span class="spacer"></span>
-        <button id="exportBtn" class="btn btn-primary" title="Export this conversation to a Markdown file" ${BUSY ? "disabled" : ""}>${ICON.download()} Export</button>
-        <button id="exportTablesBtn" class="btn" title="Export every table in this conversation to an Excel file (opens in Google Sheets too)" ${BUSY ? "disabled" : ""}>${ICON.table()} Export tables</button>
-        <button id="exportDiagramsBtn" class="btn" title="Save every Mermaid diagram in this conversation as a full-size PNG image" ${BUSY ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
+        <button id="exportBtn" class="btn btn-primary" title="${esc(ex.mdTitle)}" ${BUSY || !ex.md ? "disabled" : ""}>${ICON.download()} Export</button>
+        <button id="exportTablesBtn" class="btn" title="${esc(ex.tablesTitle)}" ${BUSY || !ex.tables ? "disabled" : ""}>${ICON.table()} Export tables</button>
+        <button id="exportDiagramsBtn" class="btn" title="${esc(ex.diagramsTitle)}" ${BUSY || !ex.diagrams ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
         <button id="deleteSelectedBtn" class="btn" ${BUSY ? "disabled" : ""}>${ICON.trash()} Delete</button>
       </section>
       ${exp ? `
@@ -564,6 +707,7 @@ container holding the app. Specify either width or maxWidth, and either height o
           <span class="dot"></span>
           <span class="row-title" title="${esc(s.title)}">${esc(s.title)}</span>
           ${s.pinned ? '<span class="tag">Pinned</span>' : ""}
+          ${syncBadge(s)}
         </div>
         <span class="c-time">${s.is_current ? "Active now" : esc(fmtTime(s.updated_at))}</span>
         <div class="c-ctx">
@@ -680,6 +824,28 @@ container holding the app. Specify either width or maxWidth, and either height o
     const on =(id, ev, fn) => { const el = document.getElementById(id); if (el) el[ev] = fn; };
 
     on("refreshBtn", "onclick", () => loadDashboard(DATA.selected_session?.conversation_id));
+    const toggleSync = () => { SYNC_OPEN = !SYNC_OPEN; SYNC_DRAFT = null; render(); };
+    on("syncBtn", "onclick", toggleSync);
+    on("syncState", "onclick", toggleSync);
+    on("openSyncBtn", "onclick", toggleSync);
+    on("closeSyncBtn", "onclick", toggleSync);
+    on("syncFolderInput", "oninput", e => {
+      SYNC_DRAFT = e.target.value;
+      const b = document.getElementById("saveSyncBtn");
+      if (b) b.disabled = BUSY || !SYNC_DRAFT.trim();
+    });
+    const saveSync = async folder => {
+      const res = await callTool("set_pin_sync_folder", { folder, selected_conversation_id: DATA.selected_session?.conversation_id });
+      const r = res && res.structuredContent && res.structuredContent.pin_sync_result;
+      // On an error keep the typed folder so it can be fixed.
+      if (r) { NOTICE = { ok: r.ok, message: r.message }; if (r.ok) SYNC_DRAFT = null; }
+      render();
+    };
+    on("saveSyncBtn", "onclick", () => saveSync(SYNC_DRAFT ?? DATA.pin_sync?.folder ?? ""));
+    on("syncFolderInput", "onkeydown", e => {
+      if (e.key === "Enter" && !BUSY && e.target.value.trim()) saveSync(e.target.value);
+      if (e.key === "Escape") { e.stopPropagation(); toggleSync(); }
+    });
     on("pickBtn", "onclick", () => {
       if (PICK_OPEN) { closePick(); render(); return; }
       PICK_OPEN = true; PICK_Q = "";
@@ -766,12 +932,14 @@ container holding the app. Specify either width or maxWidth, and either height o
       b.onclick = async () => {
         const s = findSession(b.dataset.pin);
         if (!s) return;
+        if (DATA.pin_sync?.enabled) { SYNC_WAIT_SINCE = Date.now(); NOTICE = null; }
         const res = await callTool("app_set_pinned", {
           conversation_id: s.conversation_id,
           pinned: !s.pinned,
           selected_conversation_id: DATA.selected_session?.conversation_id,
         });
         const r = res && res.structuredContent && res.structuredContent.pin_result;
+        if (!r || !r.ok) { SYNC_WAIT_SINCE = 0; SYNC_WAIT_SEEN = false; }
         // Only speak up when something went wrong or the pin couldn't reach Antigravity.
         if (r && (!r.ok || /only/.test(r.message))) { NOTICE = { ok: r.ok, message: r.message }; render(); }
         else if (!res) { NOTICE = { ok: false, message: "Couldn't change the pin. Try Refresh." }; render(); }
