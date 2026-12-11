@@ -4,24 +4,19 @@
 from __future__ import annotations
 
 import argparse
-import errno
-import hashlib
 import html
 import json
 import os
-import platform
 import re
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -197,626 +192,6 @@ def set_pinned(conversation_id: str, pinned: bool) -> tuple[bool, str]:
     pins.add(conversation_id)
     save_pins(pins)
     return True, "Pinned in this plugin only (Antigravity didn't respond)."
-
-
-# ---------- pin sync through a shared folder ----------
-# Each device writes only its own file, <folder>/session-usage-pins/<device id>.json, so a file-sync
-# service (Google Drive, Dropbox, OneDrive, Syncthing, a git repo...) never has to merge one file
-# edited on two machines. Every file maps a conversation id to {pinned, title, updated_at, device}.
-# For each conversation the newest entry across all files wins. Unpins are kept as entries too, so
-# they spread like pins. A conversation that doesn't exist on this device is skipped until it does.
-
-PIN_SYNC_SUBDIR = "session-usage-pins"
-PIN_SYNC_TOMBSTONE_DAYS = 90
-PIN_SYNC_INTERVAL_SECONDS = 15
-_PIN_SYNC_LOCK = threading.Lock()
-_PIN_SYNC_WAKE = threading.Event()
-_LAST_PIN_SYNC: dict[str, Any] = {}
-_LAST_PIN_SYNC_CHANGE: dict[str, Any] = {}  # the last sync that changed something, for the dashboard
-_PIN_SYNC_REQUESTED_AT = 0.0  # monotonic time of a pin change not synced yet (0: none)
-
-
-def _pin_sync_config_path() -> Path:
-    return _DATA_DIR / "pin_sync.json"
-
-
-def _pin_sync_state_path() -> Path:
-    return _DATA_DIR / "pin_sync_state.json"
-
-
-def _read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _write_json_atomic(path: Path, data: Any, only_if_changed: bool = False) -> None:
-    text = json.dumps(data, indent=2, sort_keys=True)
-    if only_if_changed:
-        try:
-            if path.read_text(encoding="utf-8") == text:
-                return
-        except OSError:
-            pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def load_pin_sync_config() -> dict[str, str]:
-    """{"folder": shared folder or "", "device_id": this device's id, "device_name": host name}."""
-    raw = _read_json(_pin_sync_config_path())
-    raw = raw if isinstance(raw, dict) else {}
-    config = {
-        "folder": str(raw.get("folder") or ""),
-        "device_id": str(raw.get("device_id") or ""),
-        "device_name": str(raw.get("device_name") or ""),
-    }
-    if not _UUID_RE.match(config["device_id"]):
-        config["device_id"] = str(uuid.uuid4())
-        config["device_name"] = config["device_name"] or platform.node() or "device"
-        _write_json_atomic(_pin_sync_config_path(), config)
-    return config
-
-
-def _folder_error(folder: str, exc: OSError) -> str:
-    """Say why the shared folder can't be used, with the fix when it is a known one."""
-    if exc.errno in (errno.ENOTCONN, errno.EIO, errno.ESTALE):
-        fix = (
-            " If it is the Google Drive mount set up by setup-pin-sync.sh, run: "
-            "systemctl --user restart session-usage-pin-sync-mount.service"
-            if sys.platform.startswith("linux") else " Check that your sync app (Google Drive, Dropbox...) is running."
-        )
-        return f"The shared folder {folder} isn't reachable: the drive it lives on has stopped.{fix}"
-    return f"Can't use the shared folder {folder}: {exc.strerror or exc}"
-
-
-def set_pin_sync_folder(folder: str) -> tuple[bool, str]:
-    """Turn pin sync on with an existing folder, or off with an empty string."""
-    config = load_pin_sync_config()
-    folder = (folder or "").strip()
-    if not folder:
-        config["folder"] = ""
-        _write_json_atomic(_pin_sync_config_path(), config)
-        return True, "Pin sync turned off."
-    path = Path(os.path.expandvars(os.path.expanduser(folder)))
-    if not path.is_absolute():
-        return False, "Give the full path of the shared folder."
-    try:
-        if not path.is_dir():
-            return False, f"Folder not found: {path}. Pick a folder that your sync service (Drive, Dropbox, Syncthing...) already syncs."
-        (path / PIN_SYNC_SUBDIR).mkdir(exist_ok=True)
-    except OSError as exc:
-        return False, _folder_error(str(path), exc)
-    config["folder"] = str(path)
-    _write_json_atomic(_pin_sync_config_path(), config)
-    return True, f"Pins sync through {path / PIN_SYNC_SUBDIR}."
-
-
-def _read_pin_entries(path: Path) -> dict[str, dict[str, Any]]:
-    raw = _read_json(path)
-    pins = raw.get("pins") if isinstance(raw, dict) else None
-    if not isinstance(pins, dict):
-        return {}
-    entries: dict[str, dict[str, Any]] = {}
-    for cid, entry in pins.items():
-        if not (isinstance(cid, str) and _UUID_RE.match(cid) and isinstance(entry, dict)):
-            continue
-        stamp = entry.get("updated_at")
-        when = _parse_iso(stamp) if isinstance(stamp, str) else None
-        if when is None:
-            continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        entries[cid] = {
-            "pinned": bool(entry.get("pinned")),
-            "title": str(entry.get("title") or ""),
-            "updated_at": when.isoformat(),
-            "device": str(entry.get("device") or ""),
-        }
-    return entries
-
-
-def sync_pins() -> dict[str, Any]:
-    """Merge this device's pins with the shared folder. One sync at a time; remembers the result for the dashboard."""
-    global _PIN_SYNC_REQUESTED_AT
-    with _PIN_SYNC_LOCK:
-        started = time.monotonic()
-        try:
-            status = _sync_pins()
-        except Exception as exc:
-            folder = load_pin_sync_config()["folder"]
-            message = _folder_error(folder, exc) if isinstance(exc, OSError) else f"Pin sync failed: {exc}"
-            status = {"enabled": True, "folder": folder, "ok": False, "message": message}
-        _LAST_PIN_SYNC.clear()
-        _LAST_PIN_SYNC.update(status, folder_synced=status.get("folder", ""))
-        change = _describe_pin_sync_change(status)
-        if change or _LAST_PIN_SYNC_CHANGE.get("folder") != status.get("folder", ""):
-            _LAST_PIN_SYNC_CHANGE.clear()
-            if change:
-                _LAST_PIN_SYNC_CHANGE.update(text=change, at=status.get("synced_at"), folder=status.get("folder", ""))
-        if _PIN_SYNC_REQUESTED_AT <= started:
-            _PIN_SYNC_REQUESTED_AT = 0.0  # this round saw the change that was asked for
-        return status
-
-
-def _describe_pin_sync_change(status: dict[str, Any]) -> str:
-    """One line on what a sync changed (pins shared or taken, chats copied or removed); "" if nothing."""
-    if not status.get("synced_at"):
-        return ""
-    chats = status.get("chats") or {}
-    parts = []
-    for key, label in (("exported", "Uploaded"), ("imported", "Downloaded"), ("deleted", "Removed from the folder:")):
-        titles = chats.get(key) or []
-        if titles:
-            names = ", ".join(f"“{t}”" for t in titles[:2]) + (f" and {len(titles) - 2} more" if len(titles) > 2 else "")
-            parts.append(f"{label} {names}")
-    shared, applied = status.get("shared", 0), status.get("applied", 0)
-    if shared and not parts:
-        parts.append(f"Shared {shared} pin change{'s' if shared != 1 else ''}")
-    if applied:
-        parts.append(f"Took {applied} pin change{'s' if applied != 1 else ''} from other devices")
-    return ". ".join(parts) + ("." if parts else "")
-
-
-def request_pin_sync() -> None:
-    """Ask the background loop to sync now instead of at its next tick (returns at once)."""
-    global _PIN_SYNC_REQUESTED_AT
-    _PIN_SYNC_REQUESTED_AT = time.monotonic()
-    _PIN_SYNC_WAKE.set()
-
-
-def pin_sync_status() -> dict[str, Any]:
-    """What the dashboard shows: the last background sync, never a sync of its own. A synced folder (Drive
-    through rclone, say) can take many seconds to answer, and the dashboard must not wait for it."""
-    config = load_pin_sync_config()
-    status: dict[str, Any] = {"enabled": bool(config["folder"]), "folder": config["folder"], "device_name": config["device_name"]}
-    if config["folder"] and _LAST_PIN_SYNC.get("folder_synced") == config["folder"]:
-        status.update({k: v for k, v in _LAST_PIN_SYNC.items() if k in ("ok", "message", "synced_at", "devices", "chats")})
-        if _LAST_PIN_SYNC_CHANGE.get("folder") == config["folder"]:
-            status["last_change"] = {"text": _LAST_PIN_SYNC_CHANGE["text"], "at": _LAST_PIN_SYNC_CHANGE["at"]}
-    elif config["folder"]:
-        status["message"] = "Syncing in the background…"
-    # A pin changed here and not synced yet (the dashboard checks back until it is).
-    status["syncing"] = bool(config["folder"]) and (
-        _PIN_SYNC_REQUESTED_AT > 0 or _LAST_PIN_SYNC.get("folder_synced") != config["folder"]
-    )
-    return status
-
-
-def pin_sync_loop() -> None:
-    """Background sync while the plugin runs, so pins changed here (in the dashboard or in Antigravity's own list)
-    and on other devices spread without opening the dashboard. Woken early by request_pin_sync()."""
-    first = True
-    while True:
-        if not first:
-            _PIN_SYNC_WAKE.wait(PIN_SYNC_INTERVAL_SECONDS)
-        first = False
-        _PIN_SYNC_WAKE.clear()
-        try:
-            if load_pin_sync_config()["folder"]:
-                sync_pins()
-        except Exception as exc:  # keep the loop alive; the dashboard shows sync errors
-            print(f"session-usage: pin sync failed: {exc}", file=sys.stderr)
-
-
-def _sync_pins() -> dict[str, Any]:
-    config = load_pin_sync_config()
-    status: dict[str, Any] = {"enabled": bool(config["folder"]), "folder": config["folder"], "device_name": config["device_name"]}
-    if not config["folder"]:
-        return status
-    sync_dir = Path(config["folder"]) / PIN_SYNC_SUBDIR
-    if not sync_dir.is_dir():
-        status.update(ok=False, message=f"Shared folder not found: {config['folder']}.")
-        return status
-    meta = fetch_conversation_metadata(strict=True)
-    if meta is None:
-        status.update(ok=False, message="Antigravity didn't respond, so pins weren't synced. Try Refresh.")
-        return status
-
-    now = datetime.now(timezone.utc)
-    now_iso = now.isoformat()
-    own_path = sync_dir / f"{config['device_id']}.json"
-    own = _read_pin_entries(own_path)
-    own_changed = False
-
-    # Newest entry per conversation across every device's file (this one included).
-    newest: dict[str, dict[str, Any]] = {}
-    others = [p for p in sync_dir.glob("*.json") if p != own_path and _UUID_RE.match(p.stem)]
-    devices = 1 + sum(1 for p in others if isinstance(_read_json(p), dict))
-    for entries in [own, *(_read_pin_entries(p) for p in others)]:
-        for cid, entry in entries.items():
-            if cid not in newest or _parse_iso(entry["updated_at"]) > _parse_iso(newest[cid]["updated_at"]):
-                newest[cid] = entry
-
-    # What was pinned here at the last sync with this folder. Turning sync off and on again with the same
-    # folder keeps it, so pins changed while sync was off are still shared; another folder starts afresh.
-    state = _read_json(_pin_sync_state_path())
-    state = state if isinstance(state, dict) and state.get("folder") == config["folder"] else {}
-    last_seen = state.get("pinned") if isinstance(state.get("pinned"), dict) else {}
-    fallback_pins = load_pins()
-    current: dict[str, bool] = {}
-    applied = 0
-    shared = 0
-    failed: list[str] = []
-
-    for cid, info in meta.items():
-        pinned_here = bool(info.get("pinned")) or cid in fallback_pins
-        remote = newest.get(cid)
-        if cid in last_seen:
-            changed_here = bool(last_seen[cid]) != pinned_here
-        else:
-            # Not seen by sync yet (new conversation, or sync just turned on): the shared folder wins,
-            # and a pin the folder doesn't know about yet is shared.
-            changed_here = pinned_here and remote is None
-        if changed_here:
-            # The change happened after everything this device has seen, so it must sort after it
-            # even when another device's clock runs ahead of this one.
-            stamp = now
-            if remote is not None:
-                stamp = max(now, _parse_iso(remote["updated_at"]) + timedelta(milliseconds=1))
-            own[cid] = {"pinned": pinned_here, "title": info.get("title") or "", "updated_at": stamp.isoformat(), "device": config["device_name"]}
-            own_changed = True
-            shared += 1
-        elif remote is not None and remote["pinned"] != pinned_here:
-            ok, _msg = set_pinned(cid, remote["pinned"])
-            if ok:
-                pinned_here = remote["pinned"]
-                applied += 1
-            else:
-                failed.append(info.get("title") or cid[:8])
-        current[cid] = pinned_here
-
-    # Drop this device's old unpin entries: by then every device has had time to pick them up.
-    cutoff = now - timedelta(days=PIN_SYNC_TOMBSTONE_DAYS)
-    for cid in [c for c, e in own.items() if not e["pinned"] and _parse_iso(e["updated_at"]) < cutoff]:
-        del own[cid]
-        own_changed = True
-
-    try:
-        if own_changed or not own_path.exists():
-            _write_json_atomic(own_path, {"device": config["device_name"], "pins": own})
-        _write_json_atomic(_pin_sync_state_path(), {"folder": config["folder"], "pinned": current}, only_if_changed=True)
-    except OSError as exc:
-        status.update(ok=False, message=f"Couldn't write to the shared folder: {exc}")
-        return status
-
-    # Newest pin entry per chat, this round's changes here included. A chat is pinned if this device has it
-    # and it is pinned here, else as the newest entry says.
-    entries = dict(newest)
-    for cid, entry in own.items():
-        if cid not in entries or _parse_iso(entry["updated_at"]) >= _parse_iso(entries[cid]["updated_at"]):
-            entries[cid] = entry
-    pinned_now = {cid: e["pinned"] for cid, e in entries.items()}
-    pinned_now.update(current)
-    chats = sync_pinned_chats(Path(config["folder"]), meta, pinned_now, entries, config["device_name"])
-
-    message = f"Synced with {devices} device{'s' if devices != 1 else ''}."
-    if applied:
-        message += f" Updated {applied} pin{'s' if applied != 1 else ''} from other devices."
-    if failed:
-        message += f" Couldn't update: {', '.join(failed[:3])}{'…' if len(failed) > 3 else ''}."
-    if chats["message"]:
-        message += " " + chats["message"]
-    status.update(
-        ok=not failed and not chats["errors"], message=message, synced_at=now_iso, devices=devices, chats=chats,
-        shared=shared, applied=applied,
-    )
-    return status
-
-
-# ---------- pinned chats through the shared folder ----------
-# Each pinned chat is copied to <folder>/session-usage-chats/<id>/: conversation.db (an SQLite backup of
-# conversations/<id>.db), annotations.pbtxt (title, pin) and brain.zip (brain/<id>/), then manifest.json
-# last, which says the copy is complete. When the chat is unpinned its copy is deleted from the folder;
-# chats already copied onto devices stay there. A chat that isn't on this device is imported from its copy,
-# and Antigravity picks it up without a restart.
-#
-# Versions are compared by a hash of the database's rows, not its file: Antigravity rewrites the file
-# (WAL checkpoints) without changing the chat. A copy is updated only from the side that changed since the
-# last sync; when a chat was continued on two devices, both keep their own copy and nothing is overwritten.
-
-CHAT_SYNC_SUBDIR = "session-usage-chats"
-_CHAT_HASH_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
-
-
-def _chat_sync_state_path() -> Path:
-    return _DATA_DIR / "chat_sync_state.json"
-
-
-def _local_chat_paths(cid: str) -> dict[str, Path] | None:
-    """conversations/<id>.db, annotations/<id>.pbtxt and brain/<id>/ in the IDE's data dir, if the chat is there."""
-    root = _get_app_data_dir()
-    db = root / "conversations" / f"{cid}.db"
-    if not db.is_file():
-        return None
-    return {"db": db, "annotations": root / "annotations" / f"{cid}.pbtxt", "brain": root / "brain" / cid}
-
-
-def _db_rows_hash(db: Path) -> str:
-    """Hash of every row of a chat database (read-only), cached until the file or its WAL changes."""
-    wal = db.with_name(db.name + "-wal")
-    st = db.stat()
-    wst = wal.stat() if wal.exists() else None
-    key = (st.st_mtime_ns, st.st_size, wst.st_mtime_ns if wst else 0, wst.st_size if wst else 0)
-    cached = _CHAT_HASH_CACHE.get(str(db))
-    if cached and cached[0] == key:
-        return cached[1]
-    digest = hashlib.sha256()
-    con = sqlite3.connect(f"{Path(db).as_uri()}?mode=ro", uri=True, timeout=5)
-    try:
-        tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-        for table in tables:
-            digest.update(f"\x00{table}\x00".encode())
-            for row in con.execute(f'SELECT * FROM "{table}" ORDER BY 1'):
-                digest.update(repr(row).encode())
-    finally:
-        con.close()
-    value = digest.hexdigest()
-    _CHAT_HASH_CACHE[str(db)] = (key, value)
-    return value
-
-
-def _sqlite_backup(src: Path, dst: Path) -> None:
-    """Consistent copy of a live SQLite database (Antigravity may be writing to it)."""
-    source = sqlite3.connect(f"{Path(src).as_uri()}?mode=ro", uri=True, timeout=10)
-    target = sqlite3.connect(str(dst))
-    try:
-        source.backup(target)
-    finally:
-        target.close()
-        source.close()
-
-
-def _zip_dir(folder: Path, dst: Path) -> None:
-    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
-        if folder.is_dir():
-            for path in sorted(folder.rglob("*")):
-                if path.is_file() and not path.is_symlink():
-                    zf.write(path, path.relative_to(folder).as_posix())
-
-
-def _unzip_dir(src: Path, folder: Path) -> None:
-    """Extract into a fresh folder next to the target, then swap it in. Refuses paths that leave the folder."""
-    tmp = folder.with_name(f".{folder.name}.importing")
-    if tmp.exists():
-        _remove_target(tmp)
-    tmp.mkdir(parents=True)
-    with zipfile.ZipFile(src) as zf:
-        for member in zf.namelist():
-            target = (tmp / member).resolve()
-            if not str(target).startswith(str(tmp.resolve()) + os.sep):
-                raise ValueError(f"unsafe path in brain.zip: {member}")
-        zf.extractall(tmp)
-    if folder.exists():
-        old = folder.with_name(f".{folder.name}.old")
-        if old.exists():
-            _remove_target(old)
-        os.replace(folder, old)
-        os.replace(tmp, folder)
-        _remove_target(old)
-    else:
-        os.replace(tmp, folder)
-
-
-def _read_chat_manifest(chat_dir: Path) -> dict[str, Any] | None:
-    raw = _read_json(chat_dir / "manifest.json")
-    if not isinstance(raw, dict) or not isinstance(raw.get("db_hash"), str):
-        return None
-    if not (chat_dir / "conversation.db").is_file():
-        return None
-    return raw
-
-
-def _export_chat(cid: str, paths: dict[str, Path], chat_dir: Path, db_hash: str, title: str, device: str) -> None:
-    """Copy one chat into the shared folder; manifest.json goes last, so a half-written copy is never read."""
-    chat_dir.mkdir(parents=True, exist_ok=True)
-    tmp_db = chat_dir / ".conversation.db.tmp"
-    tmp_zip = chat_dir / ".brain.zip.tmp"
-    tmp_ann = chat_dir / ".annotations.pbtxt.tmp"
-    local_db = _DATA_DIR / "tmp" / f"{cid}.db"
-    try:
-        # SQLite works on a local file only: synced drives (Google Drive's G:, rclone) may not lock properly.
-        local_db.parent.mkdir(parents=True, exist_ok=True)
-        if local_db.exists():
-            local_db.unlink()
-        _sqlite_backup(paths["db"], local_db)
-        shutil.copyfile(local_db, tmp_db)
-        _zip_dir(paths["brain"], tmp_zip)
-        tmp_ann.write_bytes(paths["annotations"].read_bytes() if paths["annotations"].is_file() else b"")
-        os.replace(tmp_db, chat_dir / "conversation.db")
-        os.replace(tmp_zip, chat_dir / "brain.zip")
-        os.replace(tmp_ann, chat_dir / "annotations.pbtxt")
-    finally:
-        for tmp in (tmp_db, tmp_zip, tmp_ann, local_db):
-            if tmp.exists():
-                tmp.unlink()
-    _write_json_atomic(
-        chat_dir / "manifest.json",
-        {"id": cid, "title": title, "db_hash": db_hash, "device": device, "updated_at": datetime.now(timezone.utc).isoformat()},
-    )
-
-
-class ChatNotReady(Exception):
-    """The shared folder doesn't hold the whole copy yet (its files arrive one by one); try again later."""
-
-
-def _import_chat(cid: str, chat_dir: Path, manifest: dict[str, Any], replace: bool = False) -> None:
-    """Put a chat from the shared folder into Antigravity's data dir.
-
-    Everything is staged next to the data first. Antigravity keeps an opened chat in memory and never rereads
-    its file, so a chat it already has (replace) is first deleted through Antigravity, then put back as new.
-    The database goes in last, so the title and files are in place when Antigravity notices it."""
-    root = _get_app_data_dir()
-    stage = root / ".session-usage-import" / cid
-    if stage.exists():
-        _remove_target(stage)
-    stage.mkdir(parents=True)
-    try:
-        # Copy the file as is (SQLite only ever opens the local copy), then make sure it is the version the
-        # manifest names: a synced drive may deliver the new manifest before the new database.
-        shutil.copyfile(chat_dir / "conversation.db", stage / "conversation.db")
-        try:
-            staged = _db_rows_hash(stage / "conversation.db")
-        except sqlite3.Error as exc:
-            raise ChatNotReady(f"the copy isn't complete yet ({exc})") from exc
-        finally:
-            _CHAT_HASH_CACHE.pop(str(stage / "conversation.db"), None)
-        if staged != manifest.get("db_hash"):
-            raise ChatNotReady("the copy isn't complete yet")
-        if (chat_dir / "brain.zip").is_file():
-            _unzip_dir(chat_dir / "brain.zip", stage / "brain")
-        ann = chat_dir / "annotations.pbtxt"
-        if ann.is_file() and ann.stat().st_size:
-            (stage / "annotations.pbtxt").write_bytes(ann.read_bytes())
-
-        if replace:
-            if _call_conversation_service("DeleteConversation", {"conversationId": cid}, timeout=5.0) is None:
-                raise RuntimeError("Antigravity didn't respond, so the chat wasn't replaced")
-            for leftover in (
-                root / "conversations" / f"{cid}.db",
-                root / "conversations" / f"{cid}.db-wal",
-                root / "conversations" / f"{cid}.db-shm",
-                root / "annotations" / f"{cid}.pbtxt",
-            ):
-                if leftover.exists():
-                    _remove_target(leftover)
-
-        for sub in ("annotations", "conversations", "brain"):
-            (root / sub).mkdir(parents=True, exist_ok=True)
-        if (stage / "brain").is_dir():
-            target = root / "brain" / cid
-            if target.exists():
-                _remove_target(target)
-            os.replace(stage / "brain", target)
-        if (stage / "annotations.pbtxt").is_file():
-            os.replace(stage / "annotations.pbtxt", root / "annotations" / f"{cid}.pbtxt")
-        os.replace(stage / "conversation.db", root / "conversations" / f"{cid}.db")
-    finally:
-        if stage.exists():
-            _remove_target(stage)
-        try:
-            stage.parent.rmdir()
-        except OSError:
-            pass
-
-
-def sync_pinned_chats(
-    folder: Path,
-    meta: dict[str, dict[str, Any]],
-    pinned: dict[str, bool],
-    entries: dict[str, dict[str, Any]],
-    device: str,
-) -> dict[str, Any]:
-    """Copy pinned chats to the shared folder, import the ones this device lacks, delete unpinned ones."""
-    result: dict[str, Any] = {"exported": [], "imported": [], "deleted": [], "diverged": [], "errors": [], "message": ""}
-    # Pinned chats only: synced (the folder holds this device's version), pending (not copied yet: the chat
-    # is still running, or its unpin from another device hasn't arrived), waiting, diverged or error.
-    states: dict[str, str] = result.setdefault("states", {})
-    base = folder / CHAT_SYNC_SUBDIR
-    try:
-        base.mkdir(exist_ok=True)
-    except OSError as exc:
-        result["errors"].append(str(exc))
-        result["message"] = f"Couldn't use {base}: {exc}"
-        return result
-    state = _read_json(_chat_sync_state_path())
-    state = state if isinstance(state, dict) and state.get("folder") == str(folder) else {"folder": str(folder)}
-    seen: dict[str, str] = state.get("chats") if isinstance(state.get("chats"), dict) else {}
-
-    remote_ids = {p.name for p in base.iterdir() if p.is_dir() and _UUID_RE.match(p.name)}
-    # Chats in the folder, pinned ones, and ones synced before (to forget them once unpinned).
-    for cid in sorted(remote_ids | {c for c, p in pinned.items() if p} | set(seen)):
-        chat_dir = base / cid
-        info = meta.get(cid, {})
-        title = info.get("title") or cid[:8]
-        last = seen.get(cid)
-        try:
-            manifest = _read_chat_manifest(chat_dir)
-            remote = manifest["db_hash"] if manifest else None
-            if not pinned.get(cid, False):
-                # Its copy leaves the folder only for an unpin recorded after the copy was made: the folder
-                # may bring a newly pinned chat before the pin itself arrives. Copies on devices stay.
-                entry = entries.get(cid)
-                copied_at = _parse_iso(manifest.get("updated_at")) if manifest else None
-                if entry and not entry["pinned"] and chat_dir.exists() and (
-                    copied_at is None or _parse_iso(entry["updated_at"]) > copied_at
-                ):
-                    _remove_target(chat_dir)
-                    result["deleted"].append(title)
-                seen.pop(cid, None)  # pinning it again starts afresh
-                continue
-            paths = _local_chat_paths(cid)
-            if paths is None:
-                # Not here: download it, unless it was here before (deleted on this device on purpose).
-                if manifest and last is None:
-                    _import_chat(cid, chat_dir, manifest)
-                    seen[cid] = remote
-                    result["imported"].append(manifest.get("title") or title)
-                    states[cid] = "synced"
-                continue
-            local = _db_rows_hash(paths["db"])
-            states[cid] = "pending"
-            if local == remote:
-                seen[cid] = local
-                states[cid] = "synced"
-            elif remote is None and last == local:
-                pass  # removed from the folder by an unpin elsewhere that hasn't reached this device yet
-            elif remote is None or (remote == last and local != last):
-                # Changed only here (or not in the folder yet): wait until the chat is idle, then copy it up.
-                if info.get("run_state", "RUN_STATE_IDLE") in ("RUN_STATE_IDLE", ""):
-                    _export_chat(cid, paths, chat_dir, local, title, device)
-                    seen[cid] = local
-                    result["exported"].append(title)
-                    states[cid] = "synced"
-            elif local == last:
-                # Changed only on another device: take its copy. Forget the last sync first, so a chat lost
-                # halfway through (between deleting and putting back) is downloaded again next time.
-                seen.pop(cid, None)
-                state["chats"] = seen
-                _write_json_atomic(_chat_sync_state_path(), state)
-                _import_chat(cid, chat_dir, manifest, replace=True)
-                _CHAT_HASH_CACHE.pop(str(paths["db"]), None)
-                seen[cid] = remote
-                result["imported"].append(title)
-                states[cid] = "synced"
-            else:
-                result["diverged"].append(title)
-                states[cid] = "diverged"
-        except ChatNotReady:
-            result.setdefault("waiting", []).append(title)
-            states[cid] = "waiting"
-            if last is not None:
-                seen[cid] = last  # keep what was synced before; try again next time
-        except Exception as exc:  # one broken chat must not stop the others
-            result["errors"].append(f"{title}: {exc}")
-            states[cid] = "error"
-
-    state["chats"] = seen
-    try:
-        _write_json_atomic(_chat_sync_state_path(), state, only_if_changed=True)
-    except OSError as exc:
-        result["errors"].append(str(exc))
-
-    parts = []
-    for key, label in (
-        ("exported", "Uploaded"),
-        ("imported", "Downloaded"),
-        ("deleted", "Removed from the folder"),
-        ("waiting", "Waiting for the folder to finish syncing"),
-    ):
-        if result.get(key):
-            parts.append(f"{label} {len(result[key])} chat{'s' if len(result[key]) != 1 else ''}.")
-    if result["diverged"]:
-        parts.append(
-            f"Continued on more than one device, so each keeps its own copy: {', '.join(result['diverged'][:3])}."
-        )
-    if result["errors"]:
-        parts.append(f"Chat copy failed: {'; '.join(result['errors'][:2])}.")
-    result["message"] = " ".join(parts)
-    return result
 
 
 def infer_context_limit(model_name: str, override: int = 0) -> int:
@@ -1173,9 +548,8 @@ def _call_conversation_service(method: str, body: dict[str, Any], timeout: float
     return None
 
 
-def fetch_conversation_metadata(strict: bool = False) -> dict[str, dict[str, Any]] | None:
-    """Best-effort fetch of conversation titles and run states from ConversationService.
-    With strict, None when Antigravity didn't answer (an empty dict means it has no conversations)."""
+def fetch_conversation_metadata() -> dict[str, dict[str, Any]]:
+    """Best-effort fetch of conversation titles and run states from ConversationService."""
     result: dict[str, dict[str, Any]] = {}
     page_token = ""
     for _ in range(10):
@@ -1183,8 +557,6 @@ def fetch_conversation_metadata(strict: bool = False) -> dict[str, dict[str, Any
         if page_token:
             body["pageToken"] = page_token
         payload = _call_conversation_service("ListConversations", body, timeout=1.5)
-        if payload is None and strict:
-            return None
         if not payload:
             break
         for conv in payload.get("conversations", []):
@@ -1739,7 +1111,6 @@ def collect_all_sessions(settings: dict[str, int]) -> tuple[list[dict[str, Any]]
 
 
 def build_dashboard_payload(conversation_id: str | None = None) -> dict[str, Any]:
-    pin_sync = pin_sync_status()
     settings = load_settings()
     sessions, quotas = collect_all_sessions(settings)
     pins = load_pins()
@@ -1800,7 +1171,6 @@ def build_dashboard_payload(conversation_id: str | None = None) -> dict[str, Any
         "sessions": session_summaries,
         "quotas": quotas,
         "settings": settings,
-        "pin_sync": pin_sync,
         "exportables": conversation_exportables(selected["conversation_id"]) if selected else None,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -3521,34 +2891,8 @@ def app_set_pinned(
     conversation_id: str, pinned: bool, selected_conversation_id: str | None = None
 ) -> CallToolResult:
     ok, message = set_pinned(conversation_id, pinned)
-    request_pin_sync()
     payload = build_dashboard_payload(selected_conversation_id or conversation_id)
     payload["pin_result"] = {"ok": ok, "message": message, "conversation_id": conversation_id}
-    return CallToolResult(
-        content=[TextContent(type="text", text=message)],
-        structuredContent=payload,
-        isError=not ok,
-    )
-
-
-@mcp.tool(
-    name="set_pin_sync_folder",
-    title="Sync Pins Through a Shared Folder",
-    description=(
-        "Sync pinned conversations between devices through a folder that a sync service already keeps in step "
-        "(Google Drive, Dropbox, OneDrive, Syncthing, a git repo...). Give the folder's full path to turn sync on, "
-        "or an empty string to turn it off. Only pins are synced, not the conversations: a pin shows up on another "
-        "device once that conversation exists there."
-    ),
-)
-def set_pin_sync_folder_tool(folder: str = "", selected_conversation_id: str | None = None) -> CallToolResult:
-    ok, message = set_pin_sync_folder(folder)
-    if ok:
-        request_pin_sync()
-        if folder.strip():
-            message += " Syncing in the background."
-    payload = build_dashboard_payload(selected_conversation_id)
-    payload["pin_sync_result"] = {"ok": ok, "message": message}
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
         structuredContent=payload,
@@ -3560,19 +2904,9 @@ def main() -> None:
     global _DATA_DIR
     parser = argparse.ArgumentParser(description="Session Usage & Telemetry MCP server")
     parser.add_argument("--data-dir", default=os.environ.get("PLUGIN_DATA", ""))
-    parser.add_argument(
-        "--set-pin-sync-folder",
-        metavar="PATH",
-        help="Set the shared pin sync folder ('' turns sync off), print the result and exit (used by setup-pin-sync scripts).",
-    )
     args, _ = parser.parse_known_args()
     if args.data_dir:
         _DATA_DIR = Path(args.data_dir)
-    if args.set_pin_sync_folder is not None:
-        ok, message = set_pin_sync_folder(args.set_pin_sync_folder)
-        print(message)
-        sys.exit(0 if ok else 1)
-    threading.Thread(target=pin_sync_loop, name="pin-sync", daemon=True).start()
     mcp.run()
 
 
