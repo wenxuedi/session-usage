@@ -92,6 +92,22 @@
     text-overflow: ellipsis;
   }
   .picker option { background: var(--surface); color: var(--fg); }
+  .combo { position: relative; width: 420px; max-width: 100%; }
+  .combo .picker { width: 100%; display: block; text-align: left; color: var(--fg); white-space: nowrap; overflow: hidden; }
+  .combo.open .picker { border-color: var(--accent); }
+  .pick-pop {
+    position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; right: 0; padding: 6px;
+    border-radius: var(--radius); background: var(--bg); border: 1px solid var(--line);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  }
+  .pick-pop .search { width: 100%; }
+  .pick-list { margin-top: 6px; max-height: 320px; overflow-y: auto; }
+  .pick-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer; font-size: 14px; color: var(--fg-2); }
+  .pick-item.cur { color: var(--fg); font-weight: 500; }
+  .pick-item.hi { background: var(--hover); color: var(--fg); }
+  .pick-item .row-title { font-size: 14px; flex: 1; min-width: 0; }
+  .pick-item .pick-ws { flex-shrink: 0; max-width: 40%; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pick-empty { padding: 10px; font-size: 13px; color: var(--muted); }
   .btn {
     height: 38px; padding: 0 14px; display: inline-flex; align-items: center; gap: 8px; border-radius: var(--radius);
     border: 1px solid var(--line); background: transparent; color: var(--fg-2); font-size: 14px; font-weight: 500; white-space: nowrap;
@@ -327,6 +343,9 @@ container holding the app. Specify either width or maxWidth, and either height o
   let DELETE_TARGET = null;   // session summary to delete
   let DELETE_ALL = null;      // session summaries listed when "Delete all" was pressed
   let KEEP_ACTIVE = true;
+  let PICK_OPEN = false;      // session picker dropdown
+  let PICK_Q = "";            // text typed in the picker's search box
+  let PICK_IDX = 0;           // highlighted row in the picker
 
   function esc(s) {
     return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -368,7 +387,8 @@ container holding the app. Specify either width or maxWidth, and either height o
     if (!root) return;
     if (!DATA) { root.innerHTML = '<div class="loading">Loading sessions…</div>'; return; }
 
-    const focused = document.activeElement && document.activeElement.id === "searchInput";
+    const focusId = document.activeElement && ["searchInput", "pickSearch"].includes(document.activeElement.id) ? document.activeElement.id : null;
+    const focused = !!focusId;
     const caret = focused ? document.activeElement.selectionStart : 0;
     const scroll = root.scrollTop;
 
@@ -389,10 +409,60 @@ container holding the app. Specify either width or maxWidth, and either height o
     root.scrollTop = scroll;
     bindEvents();
     if (focused) {
-      const el = document.getElementById("searchInput");
+      const el = document.getElementById(focusId);
       if (el) { el.focus(); el.setSelectionRange(caret, caret); }
     }
   }
+
+  // ---------- session picker ----------
+  function pickOptions() {
+    const sessions = DATA.sessions || [];
+    const sel = DATA.selected_session;
+    return sel && !sessions.some(x => x.conversation_id === sel.conversation_id) ? [sel, ...sessions] : sessions;
+  }
+  function pickMatches(options) {
+    const q = PICK_Q.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(o => (o.title || "").toLowerCase().includes(q) || (o.workspace || "").toLowerCase().includes(q));
+  }
+  function renderPickList(options, currentId) {
+    const hits = pickMatches(options);
+    if (!hits.length) return '<div class="pick-empty">No sessions match.</div>';
+    PICK_IDX = Math.min(Math.max(0, PICK_IDX), hits.length - 1);
+    return hits.map((o, i) => `
+      <div class="pick-item ${o.conversation_id === currentId ? "cur" : ""} ${i === PICK_IDX ? "hi" : ""}" role="option" data-pick="${esc(o.conversation_id)}" data-i="${i}">
+        <span class="row-title" title="${esc(o.title)}">${esc(o.title)}</span>
+        ${o.pinned ? '<span class="tag">Pinned</span>' : ""}
+        ${o.workspace ? `<span class="pick-ws" title="${esc(o.workspace)}">${esc(o.workspace)}</span>` : ""}
+      </div>`).join("");
+  }
+  // Redraw only the list while typing, so the search box keeps its focus and caret.
+  function refreshPickList() {
+    const list = document.getElementById("pickList");
+    if (!list) return;
+    list.innerHTML = renderPickList(pickOptions(), DATA.selected_session?.conversation_id);
+    bindPickItems();
+    list.querySelector(".pick-item.hi")?.scrollIntoView({ block: "nearest" });
+  }
+  function bindPickItems() {
+    document.querySelectorAll("[data-pick]").forEach(el => {
+      el.onmousedown = e => e.preventDefault(); // keep focus in the search box
+      el.onclick = () => choosePick(el.dataset.pick);
+      el.onmousemove = () => {
+        const i = Number(el.dataset.i);
+        if (i !== PICK_IDX) { PICK_IDX = i; refreshPickList(); }
+      };
+    });
+  }
+  function closePick() { PICK_OPEN = false; PICK_Q = ""; PICK_IDX = 0; }
+  function choosePick(id) {
+    const changed = id && id !== DATA.selected_session?.conversation_id;
+    closePick();
+    if (changed) { EXPORT_RESULT = null; loadDashboard(id); } else render();
+  }
+  document.addEventListener("mousedown", e => {
+    if (PICK_OPEN && !e.target.closest("#pickCombo")) { closePick(); render(); }
+  });
 
   // With more than one exported file, open their folder instead of copying them.
   function manyFiles(exp) {
@@ -411,9 +481,14 @@ container holding the app. Specify either width or maxWidth, and either height o
 
     return `
       <section class="bar">
-        <select id="sessionSelect" class="picker" title="Choose a session">
-          ${options.map(o => `<option value="${esc(o.conversation_id)}" ${o.conversation_id === s.conversation_id ? "selected" : ""}>${esc(o.title)}</option>`).join("")}
-        </select>
+        <div id="pickCombo" class="combo ${PICK_OPEN ? "open" : ""}">
+          <button id="pickBtn" class="picker" title="${esc(s.title)}" aria-haspopup="listbox" aria-expanded="${PICK_OPEN}">${esc(s.title)}</button>
+          ${PICK_OPEN ? `
+            <div class="pick-pop">
+              <label class="search">${ICON.search()}<input id="pickSearch" type="text" placeholder="Search sessions" value="${esc(PICK_Q)}" autocomplete="off" spellcheck="false"></label>
+              <div id="pickList" class="pick-list" role="listbox">${renderPickList(options, s.conversation_id)}</div>
+            </div>` : ""}
+        </div>
         <span class="spacer"></span>
         <button id="exportBtn" class="btn btn-primary" title="Export this conversation to a Markdown file" ${BUSY ? "disabled" : ""}>${ICON.download()} Export</button>
         <button id="exportTablesBtn" class="btn" title="Export every table in this conversation to an Excel file (opens in Google Sheets too)" ${BUSY ? "disabled" : ""}>${ICON.table()} Export tables</button>
@@ -605,7 +680,30 @@ container holding the app. Specify either width or maxWidth, and either height o
     const on =(id, ev, fn) => { const el = document.getElementById(id); if (el) el[ev] = fn; };
 
     on("refreshBtn", "onclick", () => loadDashboard(DATA.selected_session?.conversation_id));
-    on("sessionSelect", "onchange", e => { EXPORT_RESULT = null; loadDashboard(e.target.value); });
+    on("pickBtn", "onclick", () => {
+      if (PICK_OPEN) { closePick(); render(); return; }
+      PICK_OPEN = true; PICK_Q = "";
+      PICK_IDX = Math.max(0, pickOptions().findIndex(o => o.conversation_id === DATA.selected_session?.conversation_id));
+      render();
+      document.getElementById("pickSearch")?.focus();
+      document.querySelector("#pickList .pick-item.hi")?.scrollIntoView({ block: "nearest" });
+    });
+    on("pickSearch", "oninput", e => { PICK_Q = e.target.value; PICK_IDX = 0; refreshPickList(); });
+    on("pickSearch", "onkeydown", e => {
+      const hits = pickMatches(pickOptions());
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (hits.length) { PICK_IDX = (PICK_IDX + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length; refreshPickList(); }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (hits[PICK_IDX]) choosePick(hits[PICK_IDX].conversation_id);
+      } else if (e.key === "Escape") {
+        e.stopPropagation();
+        closePick(); render();
+        document.getElementById("pickBtn")?.focus();
+      }
+    });
+    bindPickItems();
     on("exportBtn", "onclick", async () => {
       const cid = DATA.selected_session?.conversation_id;
       if (!cid) return;
@@ -793,6 +891,7 @@ container holding the app. Specify either width or maxWidth, and either height o
   window.addEventListener("keydown", e => {
     if (e.key === "Escape") {
       if (DELETE_TARGET || DELETE_ALL) { DELETE_TARGET = null; DELETE_ALL = null; render(); return; }
+      if (PICK_OPEN) { closePick(); render(); return; }
       if (SEARCH) { SEARCH = ""; render(); return; }
     }
     if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
