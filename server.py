@@ -2372,10 +2372,202 @@ def _export_tables_to_files(
     }
 
 
+_MAX_MENTIONED_FILE_BYTES = 50 * 1024 * 1024
+_MD_LINK_TARGET = re.compile(r"(\]\()(<[^>\n]+>|[^)\s]+)(\))")
+_LINE_SUFFIX = re.compile(r":\d+(?:[-:]\d+)?$")
+
+
+def _mention_to_path(mention: str, tool_paths: list[str]) -> Path | None:
+    """The absolute path a link target or a word of the chat stands for, or None. A relative path or a bare
+    file name counts only when it matches exactly one file the agent's tools used in this conversation."""
+    text = mention.strip().strip("<>")
+    if text.lower().startswith("file://"):
+        text = urllib.parse.unquote(text[len("file://"):].split("#", 1)[0])
+        if re.match(r"/[A-Za-z]:", text):  # file:///C:/...
+            text = text[1:]
+    text = _LINE_SUFFIX.sub("", text.split("#L", 1)[0])
+    if not text or "\x00" in text:
+        return None
+    try:
+        path = Path(text).expanduser()
+    except (RuntimeError, ValueError):
+        return None
+    if path.is_absolute():
+        return Path(os.path.normpath(path))
+    name = text.replace("\\", "/")
+    name = name[2:] if name.startswith("./") else name
+    if not re.search(r"\w\.\w+$", name):
+        return None
+    matches = {p for p in tool_paths if p.replace("\\", "/").endswith("/" + name)}
+    return Path(matches.pop()) if len(matches) == 1 else None
+
+
+def _conversation_files(entries: list[dict[str, Any]]) -> tuple[dict[Path, int], list[str]]:
+    """The existing files mentioned in the user's questions (attachments included) and the agent's replies, in
+    order, with the number of the question they first appear in, and the paths the agent's tools used. Files that only tools touched are not mentions."""
+    turns = _collect_turns(entries)
+    tool_paths = [p for t in turns for c in t["calls"] if (p := _extract_file_path_from_args(c["args"]))]
+    found: dict[Path, int] = {}
+    qno = 0
+
+    def add(mention: str) -> None:
+        path = _mention_to_path(mention, tool_paths)
+        try:
+            if path is not None and path not in found and path.is_file():
+                found[path] = qno
+        except (OSError, ValueError):
+            pass
+
+    for turn in turns:
+        texts = list(turn["answer"])
+        if turn["user"] is not None:
+            qno += 1
+            user = turn["user"]
+            raw = next((user[k] for k in _EXPORT_TEXT_KEYS if isinstance(user.get(k), str)), "")
+            texts.insert(0, _user_request_text(raw))
+            for media in user.get("media") or []:
+                if isinstance(media, dict) and isinstance(media.get("uri"), str):
+                    add(media["uri"])
+            # Files picked with @ are listed after the request, next to slash commands (which are not files).
+            picked = re.search(r"mentioned some items in the form @\[ITEM\](.*?)</ADDITIONAL_METADATA>", raw, re.DOTALL)
+            if picked:
+                items = re.split(r"\n(?=\S.* is an? \[)", picked.group(1))
+                texts += [item for item in items[1:] if " is a [Slash Command]" not in item]
+        for text in texts:
+            for m in _MD_LINK_TARGET.finditer(text):
+                add(m.group(2))
+            for span in re.findall(r"`([^`\n]+)`", text):  # may contain spaces
+                add(span)
+            for word in re.findall(r"[^\s`'\"<>()\[\]|*,;]+", text):
+                add(word.rstrip(".:!?"))
+    return found, tool_paths
+
+
+def _copy_mentioned_files(files: dict[Path, int], target_dir: Path, md_name: str) -> tuple[dict[Path, str], list[str]]:
+    """Copy files next to the exported Markdown. Returns ({source: name in target_dir}, [why a file was skipped])."""
+    copied: dict[Path, str] = {}
+    skipped: list[str] = []
+    used = {md_name.lower(), _SUMMARY_NAME.lower()}
+    for src in files:
+        if src.parent.resolve() == target_dir.resolve():
+            continue  # an earlier export, already in the folder
+        # Same file name twice: add the parent folder, then a number.
+        name, n = src.name, 1
+        while name.lower() in used:
+            name = f"{src.stem} ({src.parent.name or 'root'}{f' {n}' if n > 1 else ''}){src.suffix}"
+            n += 1
+        used.add(name.lower())
+        try:
+            if src.stat().st_size > _MAX_MENTIONED_FILE_BYTES:
+                skipped.append(f"{src} (over {_MAX_MENTIONED_FILE_BYTES // (1024 * 1024)} MB)")
+                continue
+            shutil.copyfile(src, target_dir / name)
+        except OSError as exc:
+            skipped.append(f"{src} ({exc.strerror or exc})")
+            continue
+        copied[src] = name
+    return copied, skipped
+
+
+def _link_to_copies(content: str, copied: dict[Path, str], tool_paths: list[str]) -> str:
+    """Point the Markdown links to copied files at the copies, so the folder can be moved or shared."""
+    def relink(m: re.Match[str]) -> str:
+        path = _mention_to_path(m.group(2), tool_paths)
+        if path not in copied:
+            return m.group(0)
+        line = re.search(r"#L[^>]*", m.group(2))
+        return m.group(1) + urllib.parse.quote(copied[path]) + (line.group(0) if line else "") + m.group(3)
+
+    return _MD_LINK_TARGET.sub(relink, content)
+
+
+_SUMMARY_NAME = "00-SUMMARY.md"  # sorts first in the exported folder
+_AGENT_SUMMARY_RE = re.compile(r"<!-- agent-summary -->\n(.*?)\n<!-- /agent-summary -->", re.DOTALL)
+_SUMMARY_MAX_REPLIES = 40
+_SUMMARY_MAX_LAST_REPLY = 4000
+
+
+def _reply_gist(answers: list[str], limit: int = 300) -> str:
+    """The first sentence or paragraph of a turn's final reply: no headings, tables, code or links."""
+    text = re.sub(r"(?ms)^\s*(`{3,}|~{3,}).*?^\s*\1\s*$", "", answers[-1]) if answers else ""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip() and not re.match(r"\s*(#|\||>|-{3,}|<)", ln)), "")
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def _render_summary_markdown(
+    conversation_id: str, title: str, entries: list[dict[str, Any]], md_name: str,
+    files: dict[Path, int], copied: dict[Path, str], skipped: list[str], agent_summary: str,
+) -> str:
+    """The short file an AI (or a person) reads first in an exported folder. Built from the transcript only;
+    agent_summary is the part an agent wrote, if any."""
+    md_link = urllib.parse.quote(md_name)
+    turns = [t for t in _collect_turns(entries) if t["user"] is not None]
+    times = [t for t in (_parse_iso(e.get("created_at")) for e in entries) if t]
+    lines = [
+        f"# Summary: {title or f'Conversation {conversation_id[:8]}'}", "",
+        "> **Read this file first.** It is the overview of an exported chat. Open the other files only when you need "
+        f"their details: [{md_name}]({md_link}) is the full chat, and the files it mentions are listed below. "
+        "Files in this folder that are not listed here come from earlier exports.", "",
+        f"- **Conversation:** `{conversation_id}`",
+    ]
+    if times:
+        lines.append(f"- **Active:** {min(times).astimezone():%Y-%m-%d %H:%M} to {max(times).astimezone():%Y-%m-%d %H:%M}")
+    lines += [f"- **Exported:** {datetime.now():%Y-%m-%d %H:%M} (files are copies from this moment)",
+              f"- **Requests:** {len(turns)}", ""]
+    if agent_summary:
+        lines += ["## Summary", "", "<!-- agent-summary -->", agent_summary, "<!-- /agent-summary -->", ""]
+
+    lines += ["## Requests and replies", ""]
+    if len(turns) > _SUMMARY_MAX_REPLIES:
+        lines += [f"Replies are shown for the last {_SUMMARY_MAX_REPLIES} requests only.", ""]
+    for qno, turn in enumerate(turns, 1):
+        user = turn["user"]
+        raw = _user_request_text(next((user[k] for k in _EXPORT_TEXT_KEYS if isinstance(user.get(k), str)), ""))
+        ask = " ".join(raw.split()) or "(empty message)"
+        ask = (ask if len(ask) <= 200 else ask[:199].rstrip() + "…").replace("[", "\\[").replace("]", "\\]")
+        lines.append(f"{qno}. [{ask}]({md_link}#q{qno})")
+        if qno > len(turns) - _SUMMARY_MAX_REPLIES:
+            gist = _reply_gist(turn["answer"])
+            lines.append(f"   - {gist or ('(see the full chat)' if turn['answer'] else '(no reply)')}")
+    lines.append("")
+
+    if copied or skipped:
+        lines += ["## Files", ""]
+        for src, name in copied.items():
+            where = f"first mentioned in request {files[src]}" if files[src] else "mentioned before the first request"
+            lines.append(f"- [{name}]({urllib.parse.quote(name)}): {where}; original `{src}`")
+        lines += [f"- Not copied: {why}" for why in skipped]
+        lines.append("")
+
+    if turns and turns[-1]["answer"]:
+        last = turns[-1]["answer"][-1]
+        cut = len(last) > _SUMMARY_MAX_LAST_REPLY
+        if cut:
+            last = last[:_SUMMARY_MAX_LAST_REPLY].rsplit("\n", 1)[0]
+        lines += ["## Last reply", "", *("> " + ln if ln.strip() else ">" for ln in last.splitlines()), ""]
+        if cut:
+            lines += [f"(Cut here; the rest is in [the full chat]({md_link}#q{len(turns)}).)", ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _agent_summary_block(summary: str | None, summary_path: Path, requests: int) -> str:
+    """The agent-written part of the summary: the new one, else the one already in the folder."""
+    text = (summary or "").replace("<!--", "").replace("-->", "").strip()
+    if text:
+        return f"_Written by an agent on {datetime.now():%Y-%m-%d %H:%M}, covering requests 1 to {requests}._\n\n{text}"
+    try:
+        found = _AGENT_SUMMARY_RE.search(summary_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    return found.group(1).strip() if found else ""
+
+
 def export_conversation_to_file(
-    conversation_id: str, export_format: str = "markdown", output_dir: str | None = None
+    conversation_id: str, export_format: str = "markdown", output_dir: str | None = None, summary: str | None = None
 ) -> dict[str, Any]:
-    """Export one conversation transcript to a file. Returns {ok, message, path?, ...}."""
+    """Export one conversation transcript to a file. Returns {ok, message, path?, ...}. Markdown comes with
+    00-SUMMARY.md and copies of the files mentioned in the chat; path is then the folder and paths lists the files."""
     if not _UUID_RE.match(conversation_id or ""):
         return {"ok": False, "message": "Invalid conversation ID format."}
     export_format = (export_format or "markdown").lower()
@@ -2400,17 +2592,40 @@ def export_conversation_to_file(
     # Markdown is named after the chat title (a new export replaces the last one); other formats are stamped.
     stem = _title_filename(conversation_id, title) if export_format == "markdown" else _export_basename(conversation_id, title)
     filename = stem + _EXPORT_FORMATS[export_format]
+    is_markdown = export_format == "markdown"
+    if is_markdown and output_dir:
+        target_dir = target_dir / stem  # keep the files together instead of loose in the chosen folder
+    copied: dict[Path, str] = {}
+    skipped: list[str] = []
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
+        if is_markdown:
+            files, tool_paths = _conversation_files(entries)
+            copied, skipped = _copy_mentioned_files(files, target_dir, filename)
+            content = _link_to_copies(content, copied, tool_paths)
+            head, _, rest = content.partition("\n")
+            content = f"{head}\n\n> Overview: [{_SUMMARY_NAME}]({_SUMMARY_NAME}). Read it first.\n{rest}"
+            requests = sum(e.get("type") == "USER_INPUT" for e in entries)
+            summary_path = target_dir / _SUMMARY_NAME
+            overview = _render_summary_markdown(
+                conversation_id, title, entries, filename, files, copied, skipped,
+                _agent_summary_block(summary, summary_path, requests))
+            summary_path.write_text(_link_to_copies(overview, copied, tool_paths), encoding="utf-8")
         out_path = target_dir / filename
         out_path.write_text(content, encoding="utf-8")
     except OSError as exc:
         return {"ok": False, "message": f"Failed to write export: {exc}"}
 
+    message = f"Exported {len(entries)} transcript entries to {out_path}"
+    if is_markdown:
+        message = f"Exported the conversation, {_SUMMARY_NAME} and {len(copied)} mentioned file(s) to {target_dir}"
+    if skipped:
+        message += f". Not copied: {'; '.join(skipped)}"
     return {
         "ok": True,
-        "message": f"Exported {len(entries)} transcript entries to {out_path}",
-        "path": str(out_path),
+        "message": message,
+        "path": str(target_dir if is_markdown else out_path),
+        "paths": [str(out_path), *([str(target_dir / _SUMMARY_NAME)] if is_markdown else []), *(str(target_dir / name) for name in copied.values())],
         "format": export_format,
         "entries": len(entries),
         "conversation_id": conversation_id,
@@ -2682,14 +2897,14 @@ def get_quota_summary() -> CallToolResult:
     description=(
         "Export a specific Antigravity conversation transcript to a file. "
         "format is 'html' (self-contained page styled like the chat view), 'markdown' (only the user's "
-        "questions and the agent's replies; no models, tokens or tool calls), 'json' (raw transcript JSONL) or 'xlsx' (every Markdown table in the conversation, each in its own Excel file, for Excel or Google Sheets; returns the list of files in 'paths'). Writes to output_dir if given, otherwise to the plugin's exports folder under <chat name>/<Markdown|Excel|HTML|JSON>/, "
+        "questions and the agent's replies; no models, tokens or tool calls; the files mentioned in the chat and an overview, 00-SUMMARY.md, go into the same folder, listed in 'paths'; pass 'summary', a short Markdown summary you write of the goal, decisions, results and open points, to put it at the top of that overview), 'json' (raw transcript JSONL) or 'xlsx' (every Markdown table in the conversation, each in its own Excel file, for Excel or Google Sheets; returns the list of files in 'paths'). Writes to output_dir if given, otherwise to the plugin's exports folder under <chat name>/<Markdown|Excel|HTML|JSON>/, "
         "and returns the file path."
     ),
 )
 def export_conversation(
-    conversation_id: str, format: str = "markdown", output_dir: str | None = None
+    conversation_id: str, format: str = "markdown", output_dir: str | None = None, summary: str | None = None
 ) -> CallToolResult:
-    result = export_conversation_to_file(conversation_id, format, output_dir)
+    result = export_conversation_to_file(conversation_id, format, output_dir, summary)
     return CallToolResult(
         content=[TextContent(type="text", text=result["message"])],
         structuredContent=result,

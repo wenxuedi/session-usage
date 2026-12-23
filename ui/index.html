@@ -471,7 +471,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     const why = e && e.reason;
     return {
       md, tables, diagrams,
-      mdTitle: md ? "Export this conversation to a Markdown file" : (why || "Nothing to export yet: this chat has no questions or replies."),
+      mdTitle: md ? "Export this conversation to Markdown, with a summary file and the files mentioned in it" : (why || "Nothing to export yet: this chat has no questions or replies."),
       tablesTitle: tables
         ? `Export ${e ? plural(e.tables, "table") : "every table"} in this conversation to Excel (opens in Google Sheets too)`
         : (why || "No tables in this chat."),
