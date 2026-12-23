@@ -1172,6 +1172,9 @@ def build_dashboard_payload(conversation_id: str | None = None) -> dict[str, Any
         "quotas": quotas,
         "settings": settings,
         "exportables": conversation_exportables(selected["conversation_id"]) if selected else None,
+        "exported_files": ({"conversation_id": selected["conversation_id"],
+                            "files": count_exports(selected["conversation_id"]),
+                            "all_files": count_exports(None)} if selected else None),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -2777,6 +2780,56 @@ def open_export_folder(path: str) -> dict[str, Any]:
     return {"ok": True, "message": f"Opened {folder}."}
 
 
+def _export_entries(conversation_id: str | None) -> list[Path]:
+    """What to delete in exports/: this chat's exports/<chat name>/ folders (the name ends with the id's first
+    8 characters, so folders from before the chat was renamed are found too), or with no id everything in it."""
+    exports_dir = _DATA_DIR / "exports"
+    short = (conversation_id or "")[:8]
+    if (conversation_id is not None and len(short) < 8) or not exports_dir.is_dir():
+        return []
+    try:
+        return [d for d in exports_dir.iterdir()
+                if conversation_id is None
+                or (d.is_dir() and not d.is_symlink() and (d.name == short or d.name.endswith("-" + short)))]
+    except OSError:
+        return []
+
+
+def count_exports(conversation_id: str | None) -> int:
+    """How many exported files this chat (or, with no id, every chat) has in the exports folder."""
+    total = 0
+    for entry in _export_entries(conversation_id):
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                total += sum(1 for p in entry.rglob("*") if p.is_file())
+            else:
+                total += 1
+        except OSError:
+            pass
+    return total
+
+
+def clear_exports(conversation_id: str | None) -> dict[str, Any]:
+    """Delete every file this chat has exported, or with no id every chat's exports. Returns {ok, message, removed}."""
+    whose = "this chat" if conversation_id else "all chats"
+    entries = _export_entries(conversation_id)
+    files = count_exports(conversation_id)
+    if not entries:
+        return {"ok": True, "message": "This chat has no exported files." if conversation_id else "The exports folder is empty.",
+                "removed": 0}
+    failed: list[str] = []
+    for entry in entries:
+        try:
+            _remove_target(entry)
+        except OSError as exc:
+            failed.append(f"{entry.name}: {exc}")
+    removed = max(0, files - count_exports(conversation_id))
+    if failed:
+        return {"ok": False, "removed": removed,
+                "message": f"Deleted {removed} of {files} exported file(s). Close any open file and try again. ({failed[0]})"}
+    return {"ok": True, "removed": removed, "message": f"Deleted {removed} exported file(s) of {whose}."}
+
+
 def _fmt_num(n: int) -> str:
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f}M"
@@ -2982,6 +3035,23 @@ def app_open_export_folder(path: str) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=result["message"])],
         structuredContent=result,
+    )
+
+
+@mcp.tool(
+    name="app_clear_exports",
+    title="Clear Exported Files",
+    description=("App-only tool to delete every file a conversation has exported (or, with all_chats, "
+                 "every file in the exports folder), then refresh the dashboard."),
+    meta={"ui": {"visibility": ["app"]}},
+)
+def app_clear_exports(conversation_id: str, all_chats: bool = False) -> CallToolResult:
+    result = clear_exports(None if all_chats else conversation_id)
+    payload = build_dashboard_payload(conversation_id)
+    payload["clear_result"] = result
+    return CallToolResult(
+        content=[TextContent(type="text", text=result["message"])],
+        structuredContent=payload,
     )
 
 

@@ -342,6 +342,7 @@ container holding the app. Specify either width or maxWidth, and either height o
   let NOTICE = null;          // { ok, message } from the last delete
   let DELETE_TARGET = null;   // session summary to delete
   let DELETE_ALL = null;      // session summaries listed when "Delete all" was pressed
+  let CLEAR_EXPORTS = null;   // { conversation_id, title, files, allFiles, all } when "Clear exports" was pressed
   let KEEP_ACTIVE = true;
   let PICK_OPEN = false;      // session picker dropdown
   let PICK_Q = "";            // text typed in the picker's search box
@@ -404,6 +405,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         ${renderSessions()}
       </div>
       ${DELETE_TARGET ? renderDeleteModal(DELETE_TARGET) : ""}
+      ${CLEAR_EXPORTS ? renderClearExportsModal(CLEAR_EXPORTS) : ""}
       ${DELETE_ALL ? renderDeleteAllModal(DELETE_ALL) : ""}
     `;
     root.scrollTop = scroll;
@@ -481,6 +483,18 @@ container holding the app. Specify either width or maxWidth, and either height o
     };
   }
 
+  // How many files this chat has exported, as the server last counted them (null if unknown).
+  function exportedCount(s) {
+    const e = DATA.exported_files;
+    return e && e.conversation_id === s.conversation_id ? Number(e.files || 0) : null;
+  }
+  function exportedTitle(s) {
+    const n = exportedCount(s);
+    return n === null || EXPORT_RESULT ? "Delete the files this chat (or every chat) has exported, so old exports can't be mixed up with new ones"
+      : n ? `Delete the ${plural(n, "file")} this chat has exported, so old exports can't be mixed up with new ones`
+      : "This chat has no exported files yet. You can still clear the exports of other chats.";
+  }
+
   // With more than one exported file, open their folder instead of copying them.
   function manyFiles(exp) {
     return !!(exp && exp.paths && exp.paths.length > 1);
@@ -511,6 +525,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         <button id="exportBtn" class="btn btn-primary" title="${esc(ex.mdTitle)}" ${BUSY || !ex.md ? "disabled" : ""}>${ICON.download()} Export</button>
         <button id="exportTablesBtn" class="btn" title="${esc(ex.tablesTitle)}" ${BUSY || !ex.tables ? "disabled" : ""}>${ICON.table()} Export tables</button>
         <button id="exportDiagramsBtn" class="btn" title="${esc(ex.diagramsTitle)}" ${BUSY || !ex.diagrams ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
+        <button id="clearExportsBtn" class="btn" title="${esc(exportedTitle(s))}" ${BUSY ? "disabled" : ""}>${ICON.trash()} Clear exports</button>
         <button id="deleteSelectedBtn" class="btn" ${BUSY ? "disabled" : ""}>${ICON.trash()} Delete</button>
       </section>
       ${exp ? `
@@ -608,6 +623,28 @@ container holding the app. Specify either width or maxWidth, and either height o
           <div class="modal-actions">
             <button id="cancelDeleteBtn" class="btn">Cancel</button>
             <button id="confirmDeleteBtn" class="btn btn-danger">${ICON.trash()} Delete</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderClearExportsModal(t) {
+    const others = Math.max(0, t.allFiles - t.files);
+    const n = t.all ? t.allFiles : t.files;
+    return `
+      <div class="backdrop" data-close>
+        <div class="modal" role="dialog" aria-modal="true">
+          <h3>${n ? `Delete ${plural(n, "exported file")}?` : "No exported files"}</h3>
+          <p>${t.all
+            ? "Everything in the exports folder, from every chat, will be deleted. The chats themselves are kept."
+            : t.files
+              ? `Everything exported from “${esc(t.title)}” (Markdown, Excel, diagrams, HTML, JSON) will be deleted from the exports folder. The chat itself is kept.`
+              : `“${esc(t.title)}” has nothing in the exports folder.`}</p>
+          ${others ? `<label class="check"><input id="clearAllExportsChk" type="checkbox" ${t.all ? "checked" : ""}> Also delete the exports of other chats (${plural(others, "file")})</label>` : ""}
+          <div class="modal-actions">
+            <button id="cancelClearExportsBtn" class="btn">${n ? "Cancel" : "Close"}</button>
+            ${n ? `<button id="confirmClearExportsBtn" class="btn btn-danger">${ICON.trash()} Delete ${n}</button>` : ""}
           </div>
         </div>
       </div>
@@ -763,6 +800,18 @@ container holding the app. Specify either width or maxWidth, and either height o
     on("dismissExportBtn", "onclick", () => { EXPORT_RESULT = null; render(); });
     on("dismissNoticeBtn", "onclick", () => { NOTICE = null; render(); });
     on("deleteSelectedBtn", "onclick", () => openDelete(DATA.selected_session?.conversation_id));
+    on("clearExportsBtn", "onclick", async () => {
+      const cid = DATA.selected_session?.conversation_id;
+      if (!cid) return;
+      // Count the files again: exports made since the last refresh aren't in DATA yet.
+      await loadDashboard(cid);
+      const s = DATA.selected_session;
+      if (!s || s.conversation_id !== cid) return;
+      const files = exportedCount(s) || 0;
+      const allFiles = Math.max(files, Number((DATA.exported_files && DATA.exported_files.all_files) || 0));
+      CLEAR_EXPORTS = { conversation_id: cid, title: s.title, files, allFiles, all: false };
+      render();
+    });
 
     on("searchInput", "oninput", e => { SEARCH = e.target.value; render(); });
     on("deleteAllBtn", "onclick", async () => {
@@ -801,7 +850,20 @@ container holding the app. Specify either width or maxWidth, and either height o
 
     // Modals
     document.querySelectorAll("[data-close]").forEach(bd => {
-      bd.onclick = e => { if (e.target === bd) { DELETE_TARGET = null; DELETE_ALL = null; render(); } };
+      bd.onclick = e => { if (e.target === bd) { DELETE_TARGET = null; DELETE_ALL = null; CLEAR_EXPORTS = null; render(); } };
+    });
+    on("cancelClearExportsBtn", "onclick", () => { CLEAR_EXPORTS = null; render(); });
+    on("clearAllExportsChk", "onchange", e => { CLEAR_EXPORTS.all = e.target.checked; render(); });
+    on("confirmClearExportsBtn", "onclick", async () => {
+      const cid = CLEAR_EXPORTS.conversation_id, all = CLEAR_EXPORTS.all;
+      CLEAR_EXPORTS = null;
+      const res = await callTool("app_clear_exports", { conversation_id: cid, all_chats: all });
+      const r = res && res.structuredContent && res.structuredContent.clear_result;
+      if (r) {
+        if (EXPORT_RESULT && (all || EXPORT_RESULT.conversation_id === cid)) EXPORT_RESULT = null;  // its path is gone
+        NOTICE = { ok: r.ok, message: r.message };
+        render();
+      }
     });
     on("cancelDeleteBtn", "onclick", () => { DELETE_TARGET = null; render(); });
     on("confirmDeleteBtn", "onclick", async () => {
@@ -908,7 +970,7 @@ container holding the app. Specify either width or maxWidth, and either height o
 
   window.addEventListener("keydown", e => {
     if (e.key === "Escape") {
-      if (DELETE_TARGET || DELETE_ALL) { DELETE_TARGET = null; DELETE_ALL = null; render(); return; }
+      if (DELETE_TARGET || DELETE_ALL || CLEAR_EXPORTS) { DELETE_TARGET = null; DELETE_ALL = null; CLEAR_EXPORTS = null; render(); return; }
       if (PICK_OPEN) { closePick(); render(); return; }
       if (SEARCH) { SEARCH = ""; render(); return; }
     }
