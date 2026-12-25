@@ -1,0 +1,12 @@
+{
+  "chat-export-buttons": {
+    "enabled": false,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"/home/admin/.gemini/config/plugins/session-usage/.venv/bin/python3\" chat_card_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

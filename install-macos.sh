@@ -17,13 +17,15 @@ EXPLICIT_PYTHON=""
 
 usage() {
   cat <<EOF
-Usage: bash $(basename "$0") [OPTIONS]
+Usage: bash $(basename "$0") [IDE folder or .app]
+       bash $(basename "$0") --plugin [PLUGIN OPTIONS]
 
-macOS installer for the Session Usage & Telemetry Antigravity IDE plugin.
-By default, installs globally to ~/.gemini/config/plugins/${PLUGIN_NAME}
-with an isolated Python virtual environment (.venv) containing ${MCP_SPEC}.
+Installs the Session Usage extension into Antigravity IDE.
+With --plugin, installs the Session Usage & Telemetry plugin instead, globally to
+~/.gemini/config/plugins/${PLUGIN_NAME} with an isolated Python virtual environment
+(.venv) containing ${MCP_SPEC}.
 
-Options:
+Plugin options (after --plugin):
   --python <path>     Python 3.10+ executable to use (skips auto-discovery)
   --workspace <dir>   Install into <dir>/.agents/plugins/${PLUGIN_NAME} instead of global plugins
   --system-python     Use 'python3 -m pip install --user' instead of creating an isolated .venv
@@ -32,9 +34,10 @@ Options:
 
 Examples:
   bash install-macos.sh
-  bash install-macos.sh --python /opt/homebrew/bin/python3.12
-  bash install-macos.sh --workspace ~/projects/my-app
-  bash install-macos.sh --uninstall
+  bash install-macos.sh --plugin
+  bash install-macos.sh --plugin --python /opt/homebrew/bin/python3.12
+  bash install-macos.sh --plugin --workspace ~/projects/my-app
+  bash install-macos.sh --plugin --uninstall
 EOF
 }
 
@@ -48,6 +51,17 @@ die() {
 }
 
 [[ "$(uname -s)" == "Darwin" ]] || die "This installer is for macOS. On Linux use install.sh; on Windows use install.ps1."
+
+# Without --plugin only the IDE extension is installed; what follows is for the plugin.
+case "${1:-}" in
+  --plugin) shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "$1 is a plugin option: use --plugin $* (run with --help for usage)" ;;
+  *)
+    [[ -f "${SOURCE_DIR}/extension/install.sh" ]] || die "Missing ${SOURCE_DIR}/extension/install.sh"
+    exec bash "${SOURCE_DIR}/extension/install.sh" "$@"
+    ;;
+esac
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -107,7 +121,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
-for req in plugin.json server.py mcp_config.json ui/index.html ui/vendor/mermaid.min.js skills/session-usage/SKILL.md; do
+for req in plugin.json server.py chat_card_hook.py hooks.json mcp_config.json ui/index.html ui/vendor/mermaid.min.js skills/session-usage/SKILL.md; do
   [[ -f "${SOURCE_DIR}/${req}" ]] || die "Missing required plugin file: ${SOURCE_DIR}/${req}"
 done
 
@@ -168,8 +182,8 @@ fi
 
 if [[ "$TARGET_REAL" != "$SOURCE_DIR" ]]; then
   log "Installing plugin files to ${TARGET_DIR}..."
-  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui/vendor"
-  for f in plugin.json server.py README.md mcp_config.json ui/index.html ui/vendor/mermaid.min.js ui/vendor/mermaid.LICENSE skills/session-usage/SKILL.md assets/logo.svg; do
+  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui/vendor" "${TARGET_DIR}/extension"
+  for f in plugin.json server.py chat_card_hook.py hooks.json README.md mcp_config.json ui/index.html ui/vendor/mermaid.min.js ui/vendor/mermaid.LICENSE skills/session-usage/SKILL.md assets/logo.svg extension/session-usage.vsix extension/install.sh extension/install.ps1 extension/install.cmd; do
     if [[ -f "${SOURCE_DIR}/${f}" ]]; then
       cp -f "${SOURCE_DIR}/${f}" "${TARGET_DIR}/${f}"
     fi
@@ -193,6 +207,12 @@ data.setdefault("mcpServers", {}).setdefault("usage", {})
 data["mcpServers"]["usage"]["command"] = sys.argv[2]
 data["mcpServers"]["usage"]["args"] = ["${PLUGIN_ROOT}/server.py", "--data-dir", "${PLUGIN_DATA}"]
 cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+# The hook runs with the same Python.
+hooks_path = cfg_path.with_name("hooks.json")
+hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+hooks["chat-export-buttons"]["PreInvocation"][0]["command"] = chr(34) + sys.argv[2] + chr(34) + " chat_card_hook.py"
+hooks_path.write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
 PY
 }
 

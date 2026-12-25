@@ -1,0 +1,61 @@
+<style>
+  /* Antigravity gives panels its theme under these names. */
+  :root {
+    --color-background-primary: var(--background);
+    --color-background-secondary: var(--card);
+    --color-border-primary: var(--border);
+    --color-text-primary: var(--foreground);
+    --color-text-secondary: var(--muted-foreground);
+  }
+</style>
+<script>
+// Stands in for the MCP Apps connection: the panel talks to main.py instead of the chat.
+(() => {
+  const params = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || location.search);
+  const config = window.__ANTIGRAVITY_SIDECAR_CONFIG__ || {};
+  const token = config.token ?? params.get("token") ?? "";
+  const cid = config.conversationId ?? params.get("conversationId") ?? "";
+  let theme;
+  let opened = false, opening = false;
+
+  async function callServerTool({ name, arguments: args }) {
+    const res = await fetch("/api/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sidecar-Token": token },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    if (!res.ok) throw new Error(res.status === 401 ? "Close this panel and open it again." : `HTTP ${res.status}`);
+    return res.json();
+  }
+  async function open() {
+    if (opened || opening) return;
+    opening = true;
+    let res;
+    try { res = await callServerTool({ name: "open_chat", arguments: { conversation_id: cid } }); }
+    catch (err) { res = { content: [{ type: "text", text: String(err.message || err) }], isError: true }; }
+    opening = false;
+    opened = !res.isError;
+    bridge.ontoolresult?.(res);
+  }
+  const bridge = window.__MCP_APP__ = {
+    callServerTool,
+    getHostContext: () => (theme ? { theme } : null),
+    async connect() { open(); },
+  };
+  // A chat that wasn't there yet when the panel opened: look again when the user comes back to it.
+  window.addEventListener("focus", open);
+  document.documentElement.addEventListener("mouseenter", open);
+
+  window.addEventListener("message", e => {
+    if (e.source !== window.parent || e.data?.type !== "theme-change") return;
+    const root = document.documentElement;
+    for (const [k, v] of Object.entries(e.data.payload?.cssVariables || {})) root.style.setProperty(k, v);
+    const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    probe.fillStyle = getComputedStyle(root).getPropertyValue("--background").trim() || "#fff";
+    probe.fillRect(0, 0, 1, 1);
+    const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+    theme = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128 ? "dark" : "light";
+    bridge.onhostcontextchanged?.({ theme });
+  });
+})();
+</script>

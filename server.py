@@ -27,6 +27,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 APP_URI = "ui://session-usage/dashboard.html"
+CHAT_APP_URI = "ui://session-usage/chat-actions.html"
 PLUGIN_ROOT = Path(__file__).resolve().parent
 DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "index.html"
 MERMAID_JS_PATH = PLUGIN_ROOT / "ui" / "vendor" / "mermaid.min.js"
@@ -2884,6 +2885,85 @@ def dashboard_html() -> str:
     return html_path.read_text(encoding="utf-8")
 
 
+@mcp.resource(
+    CHAT_APP_URI,
+    name="Chat Export Actions",
+    mime_type="text/html;profile=mcp-app",
+    meta={
+        "ui": {"prefersBorder": True, "permissions": {"clipboardWrite": {}}},
+        "com.google.antigravity/ui": {"scrollable": False},
+    },
+)
+def chat_actions_html() -> str:
+    """The dashboard page in its compact view: only the export buttons of one chat."""
+    return dashboard_html().replace('<html lang="en">', '<html lang="en" data-view="chat">', 1)
+
+
+def _chat_actions_payload(conversation_id: str | None) -> dict[str, Any] | str:
+    """Data for the export buttons shown in a chat, or an error message. Never falls back to another chat:
+    the buttons export and delete files, so a guess could act on the wrong one."""
+    if not conversation_id:
+        sessions, _ = collect_all_sessions(load_settings())
+        chats = [s for s in sessions if not s["is_subagent"]]
+        active = [s for s in chats if s["run_state"] == "RUN_STATE_RUNNING"] or [s for s in chats if s["is_current"]]
+        if len(active) != 1:
+            listed = "; ".join(f"{s['title']} ({s['conversation_id']})" for s in active[:10])
+            return "Can't tell which chat this is. Call again with this chat's conversation_id." + (
+                f" Active chats: {listed}" if listed else "")
+        conversation_id = active[0]["conversation_id"]
+    # A chat that has just started can take a moment to show up on disk.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.5)
+        payload = build_dashboard_payload(conversation_id)
+        s = payload["selected_session"]
+        if s and s["conversation_id"] == conversation_id:
+            break
+    else:
+        return f"No local conversation found with ID {conversation_id}."
+    # Stored with the chat, so keep it small: the buttons need only these.
+    return {
+        "selected_session": {"conversation_id": s["conversation_id"], "title": s["title"], "pinned": s["pinned"]},
+        "sessions": [],
+        "exportables": payload["exportables"],
+        "exported_files": payload["exported_files"],
+    }
+
+
+def _mark_chat_card_shown(conversation_id: str) -> None:
+    """Tell chat_card_hook.py that this chat has its buttons, so it stops asking for them."""
+    marker = _DATA_DIR / "chat_cards" / conversation_id
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("shown", encoding="utf-8")
+    except OSError:
+        pass
+
+
+@mcp.tool(
+    name="show_chat_actions",
+    title="Chat Export Actions",
+    description=(
+        "Show buttons right in the chat to export it: Markdown, tables to Excel, Mermaid diagrams to PNG, and clear "
+        "its exported files, plus a button to pin or unpin it. Nothing is exported until the user presses a button. Use when the user asks for export "
+        "actions or buttons or a pin button, or wants to export without saying what. Pass the current chat's conversation_id."
+    ),
+    meta={"ui": {"resourceUri": CHAT_APP_URI}},
+)
+def show_chat_actions(conversation_id: str | None = None) -> CallToolResult:
+    payload = _chat_actions_payload(conversation_id)
+    if isinstance(payload, str):
+        return CallToolResult(content=[TextContent(type="text", text=payload)], isError=True)
+    s, e = payload["selected_session"], payload["exportables"]
+    _mark_chat_card_shown(s["conversation_id"])
+    return CallToolResult(
+        content=[TextContent(type="text", text=(
+            f"Export and pin buttons for \"{s['title']}\" ({s['conversation_id']}) are shown in the chat. "
+            f"Tables: {e['tables']}, diagrams: {e['diagrams']}. Nothing has been exported yet."))],
+        structuredContent=payload,
+    )
+
+
 @mcp.tool(
     name="open_usage_dashboard",
     title="Session Usage & Telemetry",
@@ -2951,8 +3031,9 @@ def get_quota_summary() -> CallToolResult:
         "Export a specific Antigravity conversation transcript to a file. "
         "format is 'html' (self-contained page styled like the chat view), 'markdown' (only the user's "
         "questions and the agent's replies; no models, tokens or tool calls; the files mentioned in the chat and an overview, 00-SUMMARY.md, go into the same folder, listed in 'paths'; pass 'summary', a short Markdown summary you write of the goal, decisions, results and open points, to put it at the top of that overview), 'json' (raw transcript JSONL) or 'xlsx' (every Markdown table in the conversation, each in its own Excel file, for Excel or Google Sheets; returns the list of files in 'paths'). Writes to output_dir if given, otherwise to the plugin's exports folder under <chat name>/<Markdown|Excel|HTML|JSON>/, "
-        "and returns the file path."
+        "and returns the file path. The chat shows the result with buttons to open or copy it and to export more."
     ),
+    meta={"ui": {"resourceUri": CHAT_APP_URI}},
 )
 def export_conversation(
     conversation_id: str, format: str = "markdown", output_dir: str | None = None, summary: str | None = None

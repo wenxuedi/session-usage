@@ -196,6 +196,15 @@
   .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg-2); cursor: pointer; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 
+  /* Card in a chat: as tall as its content, with the dialog in the flow (the frame is too short to overlay). */
+  [data-view="chat"], [data-view="chat"] body, [data-view="chat"] #app { height: auto; overflow: visible; }
+  [data-view="chat"] .page { max-width: none; padding: 12px; }
+  [data-view="chat"] .bar { gap: 8px; padding-top: 0; }
+  [data-view="chat"] .btn { height: 32px; padding: 0 12px; font-size: 13px; }
+  [data-view="chat"] .loading { padding: 16px; font-size: 13px; }
+  [data-view="chat"] .backdrop { position: static; padding: 0 12px 12px; background: transparent; }
+  [data-view="chat"] .modal { width: 100%; padding: 16px; box-shadow: none; }
+
   @media (max-width: 760px) {
     .page { padding: 0 20px 32px; }
     .hero { gap: 28px; }
@@ -335,6 +344,9 @@ container holding the app. Specify either width or maxWidth, and either height o
   };
 
   const WARN_PCT = 85;
+  const CHAT = document.documentElement.dataset.view === "chat";  // the card in a chat, not the dashboard
+  let CHAT_ID = null;         // the one chat the card acts on
+  let CHAT_ARGS = {};         // arguments of the tool call that showed the card
   let DATA = null;
   let BUSY = false;
   let SEARCH = "";
@@ -386,6 +398,7 @@ container holding the app. Specify either width or maxWidth, and either height o
   function render() {
     const root = document.getElementById("app");
     if (!root) return;
+    if (CHAT) { renderChatCard(root); return; }
     if (!DATA) { root.innerHTML = '<div class="loading">Loading sessions…</div>'; return; }
 
     const focusId = document.activeElement && ["searchInput", "pickSearch"].includes(document.activeElement.id) ? document.activeElement.id : null;
@@ -500,6 +513,56 @@ container holding the app. Specify either width or maxWidth, and either height o
     return !!(exp && exp.paths && exp.paths.length > 1);
   }
 
+  // Shared by the dashboard and the chat card.
+  function renderExportButtons(s) {
+    const ex = exportState(s);
+    return `
+        <button id="exportBtn" class="btn btn-primary" title="${esc(ex.mdTitle)}" ${BUSY || !ex.md ? "disabled" : ""}>${ICON.download()} Export</button>
+        <button id="exportTablesBtn" class="btn" title="${esc(ex.tablesTitle)}" ${BUSY || !ex.tables ? "disabled" : ""}>${ICON.table()} Export tables</button>
+        <button id="exportDiagramsBtn" class="btn" title="${esc(ex.diagramsTitle)}" ${BUSY || !ex.diagrams ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
+        <button id="clearExportsBtn" class="btn" title="${esc(exportedTitle(s))}" ${BUSY ? "disabled" : ""}>${ICON.trash()} Clear exports</button>
+    `;
+  }
+  function renderNotices(s) {
+    const exp = EXPORT_RESULT && EXPORT_RESULT.conversation_id === s.conversation_id ? EXPORT_RESULT : null;
+    return `
+      ${exp ? `
+        <div class="notice ${exp.ok ? "" : "err"}">
+          ${exp.ok ? `<input id="exportPath" readonly value="${esc(exp.path)}" title="${esc(exp.message)}">` : `<span style="flex:1">${esc(exp.message)}</span>`}
+          ${exp.ok && !exp.pathOnly && manyFiles(exp) ? `<button id="openFolderBtn" class="link-btn" title="${esc(exp.open ? exp.open.message : `Open the folder with the ${exp.paths.length} exported files`)}" ${BUSY ? "disabled" : ""}>${exp.open ? (exp.open.ok ? "Opened" : "Open failed") : "Open folder"}</button>` : ""}
+          ${exp.ok && !exp.pathOnly && !manyFiles(exp) ? `<button id="copyFileBtn" class="link-btn" title="${esc(exp.copy ? exp.copy.message : "Copy the exported file itself, to paste into a folder or a chat")}" ${BUSY ? "disabled" : ""}>${exp.copy ? (exp.copy.ok ? "Copied" : "Copy failed") : "Copy file"}</button>` : ""}
+          ${exp.ok ? '<button id="copyPathBtn" class="link-btn">Copy path</button>' : ""}
+          <button id="dismissExportBtn" class="link-btn">Dismiss</button>
+        </div>` : ""}
+      ${NOTICE ? `
+        <div class="notice ${NOTICE.ok ? "" : "err"}">
+          <span style="flex:1">${esc(NOTICE.message)}</span>
+          <button id="dismissNoticeBtn" class="link-btn">Dismiss</button>
+        </div>` : ""}
+    `;
+  }
+
+  // The card shown in a chat: only the export and pin buttons, and what came of pressing them.
+  function renderChatCard(root) {
+    if (!DATA) {
+      root.innerHTML = `<div class="loading">${NOTICE ? esc(NOTICE.message) : "Loading…"}</div>`;
+      return;
+    }
+    const s = DATA.selected_session;
+    root.innerHTML = `
+      <div class="page">
+        <section class="bar">
+          ${renderExportButtons(s)}
+          <span class="spacer"></span>
+          <button class="btn pin-btn ${s.pinned ? "on" : ""}" data-pin="${esc(s.conversation_id)}" title="${s.pinned ? "This chat is pinned. Click to unpin it" : "Pin this chat in Antigravity. Delete all keeps pinned chats"}" ${BUSY ? "disabled" : ""}>${s.pinned ? ICON.pinFilled() : ICON.pin()} ${s.pinned ? "Unpin" : "Pin"}</button>
+        </section>
+        ${renderNotices(s)}
+      </div>
+      ${CLEAR_EXPORTS ? renderClearExportsModal(CLEAR_EXPORTS) : ""}
+    `;
+    bindEvents();
+  }
+
   function renderSession(s) {
     const sessions = DATA.sessions || [];
     const options = sessions.some(x => x.conversation_id === s.conversation_id) ? sessions : [s, ...sessions];
@@ -508,8 +571,6 @@ container holding the app. Specify either width or maxWidth, and either height o
     const used = Number(s.current_context_tokens || 0);
     const left = Math.max(0, limit - used);
     const warn = pct >= WARN_PCT;
-    const exp = EXPORT_RESULT && EXPORT_RESULT.conversation_id === s.conversation_id ? EXPORT_RESULT : null;
-    const ex = exportState(s);
 
     return `
       <section class="bar">
@@ -522,25 +583,10 @@ container holding the app. Specify either width or maxWidth, and either height o
             </div>` : ""}
         </div>
         <span class="spacer"></span>
-        <button id="exportBtn" class="btn btn-primary" title="${esc(ex.mdTitle)}" ${BUSY || !ex.md ? "disabled" : ""}>${ICON.download()} Export</button>
-        <button id="exportTablesBtn" class="btn" title="${esc(ex.tablesTitle)}" ${BUSY || !ex.tables ? "disabled" : ""}>${ICON.table()} Export tables</button>
-        <button id="exportDiagramsBtn" class="btn" title="${esc(ex.diagramsTitle)}" ${BUSY || !ex.diagrams ? "disabled" : ""}>${ICON.diagram()} Export diagrams</button>
-        <button id="clearExportsBtn" class="btn" title="${esc(exportedTitle(s))}" ${BUSY ? "disabled" : ""}>${ICON.trash()} Clear exports</button>
+        ${renderExportButtons(s)}
         <button id="deleteSelectedBtn" class="btn" ${BUSY ? "disabled" : ""}>${ICON.trash()} Delete</button>
       </section>
-      ${exp ? `
-        <div class="notice ${exp.ok ? "" : "err"}">
-          ${exp.ok ? `<input id="exportPath" readonly value="${esc(exp.path)}" title="${esc(exp.message)}">` : `<span style="flex:1">${esc(exp.message)}</span>`}
-          ${exp.ok && manyFiles(exp) ? `<button id="openFolderBtn" class="link-btn" title="${esc(exp.open ? exp.open.message : `Open the folder with the ${exp.paths.length} exported files`)}" ${BUSY ? "disabled" : ""}>${exp.open ? (exp.open.ok ? "Opened" : "Open failed") : "Open folder"}</button>` : ""}
-          ${exp.ok && !manyFiles(exp) ? `<button id="copyFileBtn" class="link-btn" title="${esc(exp.copy ? exp.copy.message : "Copy the exported file itself, to paste into a folder or a chat")}" ${BUSY ? "disabled" : ""}>${exp.copy ? (exp.copy.ok ? "Copied" : "Copy failed") : "Copy file"}</button>` : ""}
-          ${exp.ok ? '<button id="copyPathBtn" class="link-btn">Copy path</button>' : ""}
-          <button id="dismissExportBtn" class="link-btn">Dismiss</button>
-        </div>` : ""}
-      ${NOTICE ? `
-        <div class="notice ${NOTICE.ok ? "" : "err"}">
-          <span style="flex:1">${esc(NOTICE.message)}</span>
-          <button id="dismissNoticeBtn" class="link-btn">Dismiss</button>
-        </div>` : ""}
+      ${renderNotices(s)}
 
       <section class="hero">
         <div class="ctx">
@@ -671,12 +717,21 @@ container holding the app. Specify either width or maxWidth, and either height o
   }
 
   // ---------- actions ----------
+  function setData(data) {
+    // The server falls back to another session when the asked one is gone; the card must never act on that one.
+    if (CHAT && data.selected_session?.conversation_id !== CHAT_ID) {
+      DATA = null;
+      NOTICE = { ok: false, message: "This chat's local history is no longer available." };
+      return;
+    }
+    DATA = data;
+  }
   async function callTool(name, args) {
     BUSY = true; render();
     try {
       const res = await app.callServerTool({ name, arguments: args });
       if (res && res.structuredContent && res.structuredContent.sessions) {
-        DATA = res.structuredContent;
+        setData(res.structuredContent);
       } else if (res && res.isError) {
         // Surface tool/host errors instead of silently doing nothing.
         const text = (res.content || []).map(c => c && c.text).filter(Boolean).join(" ");
@@ -716,20 +771,22 @@ container holding the app. Specify either width or maxWidth, and either height o
   // Coming back to the pane: pick up pins/sessions changed in Antigravity meanwhile.
   let LAST_REFRESH = 0;
   function refreshIfStale() {
-    if (document.hidden || BUSY || DELETE_TARGET || DELETE_ALL || !DATA) return;
+    if (document.hidden || BUSY || DELETE_TARGET || DELETE_ALL || CLEAR_EXPORTS || !DATA) return;
     if (Date.now() - LAST_REFRESH < 5000) return;
     LAST_REFRESH = Date.now();
     // Quiet refresh: no busy state, so a click that brought focus back is not swallowed by a re-render.
     const cid = DATA.selected_session?.conversation_id;
     app.callServerTool({ name: "app_get_dashboard", arguments: cid ? { conversation_id: cid } : {} })
       .then(res => {
-        if (BUSY || DELETE_TARGET || DELETE_ALL) return;
-        if (res && res.structuredContent && res.structuredContent.sessions) { DATA = res.structuredContent; render(); }
+        if (BUSY || DELETE_TARGET || DELETE_ALL || CLEAR_EXPORTS) return;
+        if (res && res.structuredContent && res.structuredContent.sessions) { setData(res.structuredContent); render(); }
       })
       .catch(() => {});
   }
   window.addEventListener("focus", refreshIfStale);
-  document.addEventListener("visibilitychange", refreshIfStale);
+  // In a chat, count again when the pointer reaches the card: the chat may have new tables or diagrams by then.
+  if (CHAT) document.documentElement.addEventListener("mouseenter", refreshIfStale);
+  else document.addEventListener("visibilitychange", refreshIfStale);
 
   function bindEvents() {
     const on =(id, ev, fn) => { const el = document.getElementById(id); if (el) el[ev] = fn; };
@@ -763,20 +820,20 @@ container holding the app. Specify either width or maxWidth, and either height o
       const cid = DATA.selected_session?.conversation_id;
       if (!cid) return;
       const res = await callTool("app_export_conversation", { conversation_id: cid, format: "markdown" });
-      EXPORT_RESULT = (res && res.structuredContent) || { ok: false, message: "Export failed.", conversation_id: cid };
+      EXPORT_RESULT = { conversation_id: cid, ...((res && res.structuredContent) || { ok: false, message: "Export failed." }) };
       render();
     });
     on("exportTablesBtn", "onclick", async () => {
       const cid = DATA.selected_session?.conversation_id;
       if (!cid) return;
       const res = await callTool("app_export_conversation", { conversation_id: cid, format: "xlsx" });
-      EXPORT_RESULT = (res && res.structuredContent) || { ok: false, message: "Export failed.", conversation_id: cid };
+      EXPORT_RESULT = { conversation_id: cid, ...((res && res.structuredContent) || { ok: false, message: "Export failed." }) };
       render();
     });
     on("exportDiagramsBtn", "onclick", async () => {
       const cid = DATA.selected_session?.conversation_id;
       if (!cid) return;
-      EXPORT_RESULT = await exportDiagrams(cid);
+      EXPORT_RESULT = { conversation_id: cid, ...(await exportDiagrams(cid)) };
       render();
     });
     on("copyPathBtn", "onclick", async e => {
@@ -805,7 +862,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       if (!cid) return;
       // Count the files again: exports made since the last refresh aren't in DATA yet.
       await loadDashboard(cid);
-      const s = DATA.selected_session;
+      const s = DATA?.selected_session;
       if (!s || s.conversation_id !== cid) return;
       const files = exportedCount(s) || 0;
       const allFiles = Math.max(files, Number((DATA.exported_files && DATA.exported_files.all_files) || 0));
@@ -902,7 +959,12 @@ container holding the app. Specify either width or maxWidth, and either height o
 
   // Render one diagram at its full natural size as a PNG (2x, white background). Throws if the browser can't draw it.
   async function renderDiagramImage(mermaid, id, source) {
-    const { svg } = await mermaid.render(id, source);
+    // Drawn out of the page's flow, so a card in a chat doesn't grow and shrink meanwhile.
+    const stage = document.createElement("div");
+    stage.style.cssText = "position:fixed;top:0;left:0;width:100%;height:0;overflow:hidden;visibility:hidden";
+    document.body.appendChild(stage);
+    let svg;
+    try { ({ svg } = await mermaid.render(id, source, stage)); } finally { stage.remove(); }
     const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
     const el = doc.documentElement;
     const vb = (el.getAttribute("viewBox") || "").split(/[\s,]+/).map(Number);
@@ -975,7 +1037,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       if (SEARCH) { SEARCH = ""; render(); return; }
     }
     if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
-    if (DELETE_TARGET || DELETE_ALL || !DATA) return;
+    if (CHAT || DELETE_TARGET || DELETE_ALL || !DATA) return;
     if (e.key === "/") {
       e.preventDefault();
       document.getElementById("searchInput")?.focus();
@@ -984,8 +1046,21 @@ container holding the app. Specify either width or maxWidth, and either height o
     }
   });
 
-  app.ontoolinput = () => render();
+  // The card is shown by show_chat_actions (which sends the data) or export_conversation (which sends its result).
+  function showChatResult(res) {
+    const r = (res && res.structuredContent) || {};
+    CHAT_ID = r.selected_session?.conversation_id || r.conversation_id || CHAT_ARGS.conversation_id || null;
+    if (r.sessions) { setData(r); render(); return; }
+    const text = ((res && res.content) || []).map(c => c && c.text).filter(Boolean).join(" ");
+    if (!CHAT_ID || !("ok" in r)) { NOTICE = { ok: false, message: text || "Nothing to show." }; render(); return; }
+    // Files written to a folder of the user's choice can't be opened or copied from here, only their path.
+    EXPORT_RESULT = { ...r, conversation_id: CHAT_ID, pathOnly: !!CHAT_ARGS.output_dir };
+    loadDashboard(CHAT_ID);
+  }
+
+  app.ontoolinput = p => { CHAT_ARGS = (p && p.arguments) || {}; render(); };
   app.ontoolresult = res => {
+    if (CHAT) { showChatResult(res); return; }
     if (res && res.structuredContent && res.structuredContent.sessions) { DATA = res.structuredContent; render(); }
   };
   app.onhostcontextchanged = ctx => {
@@ -998,7 +1073,7 @@ container holding the app. Specify either width or maxWidth, and either height o
     const ctx = app.getHostContext();
     applyTheme(ctx?.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
     if (ctx?.styles?.variables) applyStyles(ctx.styles.variables);
-    if (!DATA) await loadDashboard();
+    if (!DATA && !CHAT) await loadDashboard();
   })().catch(err => {
     const root = document.getElementById("app");
     if (root) root.innerHTML = `<div class="loading">Failed to load: ${esc(String(err))}</div>`;

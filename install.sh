@@ -14,13 +14,15 @@ UNINSTALL=0
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage: $(basename "$0") [IDE folder]
+       $(basename "$0") --plugin [PLUGIN OPTIONS]
 
-Automated installer for the Session Usage & Telemetry Antigravity IDE plugin.
-By default, installs globally to ~/.gemini/config/plugins/${PLUGIN_NAME}
-with an isolated Python virtual environment (.venv) containing ${MCP_SPEC}.
+Installs the Session Usage extension into Antigravity IDE.
+With --plugin, installs the Session Usage & Telemetry plugin instead, globally to
+~/.gemini/config/plugins/${PLUGIN_NAME} with an isolated Python virtual environment
+(.venv) containing ${MCP_SPEC}.
 
-Options:
+Plugin options (after --plugin):
   --workspace <dir>   Install into <dir>/.agents/plugins/${PLUGIN_NAME} instead of global plugins
   --system-python     Use 'python3 -m pip install --user' instead of creating an isolated .venv
   --uninstall         Remove the installed plugin (honors --workspace if provided)
@@ -28,8 +30,9 @@ Options:
 
 Examples:
   bash install.sh
-  bash install.sh --workspace ~/projects/my-app
-  bash install.sh --uninstall
+  bash install.sh --plugin
+  bash install.sh --plugin --workspace ~/projects/my-app
+  bash install.sh --plugin --uninstall
 EOF
 }
 
@@ -41,6 +44,17 @@ die() {
   printf '[session-usage] ERROR: %s\n' "$*" >&2
   exit 1
 }
+
+# Without --plugin only the IDE extension is installed; what follows is for the plugin.
+case "${1:-}" in
+  --plugin) shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "$1 is a plugin option: use --plugin $* (run with --help for usage)" ;;
+  *)
+    [[ -f "${SOURCE_DIR}/extension/install.sh" ]] || die "Missing ${SOURCE_DIR}/extension/install.sh"
+    exec bash "${SOURCE_DIR}/extension/install.sh" "$@"
+    ;;
+esac
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -97,7 +111,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 fi
 
 # Validate source directory looks like the plugin
-for req in plugin.json server.py mcp_config.json ui/index.html ui/vendor/mermaid.min.js skills/session-usage/SKILL.md; do
+for req in plugin.json server.py chat_card_hook.py hooks.json mcp_config.json ui/index.html ui/vendor/mermaid.min.js skills/session-usage/SKILL.md; do
   [[ -f "${SOURCE_DIR}/${req}" ]] || die "Missing required plugin file: ${SOURCE_DIR}/${req}"
 done
 
@@ -144,15 +158,18 @@ fi
 # Copy plugin files when source and target differ
 if [[ "$TARGET_REAL" != "$SOURCE_DIR" ]]; then
   log "Installing plugin files to ${TARGET_DIR}..."
-  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui/vendor"
+  mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/session-usage" "${TARGET_DIR}/ui/vendor" "${TARGET_DIR}/extension"
   cp -f "${SOURCE_DIR}/plugin.json" "${TARGET_DIR}/plugin.json"
   cp -f "${SOURCE_DIR}/server.py" "${TARGET_DIR}/server.py"
+  cp -f "${SOURCE_DIR}/chat_card_hook.py" "${TARGET_DIR}/chat_card_hook.py"
+  cp -f "${SOURCE_DIR}/hooks.json" "${TARGET_DIR}/hooks.json"
   cp -f "${SOURCE_DIR}/README.md" "${TARGET_DIR}/README.md"
   cp -f "${SOURCE_DIR}/mcp_config.json" "${TARGET_DIR}/mcp_config.json"
   cp -f "${SOURCE_DIR}/ui/index.html" "${TARGET_DIR}/ui/index.html"
   cp -f "${SOURCE_DIR}/ui/vendor/mermaid.min.js" "${TARGET_DIR}/ui/vendor/mermaid.min.js"
   cp -f "${SOURCE_DIR}/ui/vendor/mermaid.LICENSE" "${TARGET_DIR}/ui/vendor/mermaid.LICENSE"
   cp -f "${SOURCE_DIR}/skills/session-usage/SKILL.md" "${TARGET_DIR}/skills/session-usage/SKILL.md"
+  cp -f "${SOURCE_DIR}/extension/"* "${TARGET_DIR}/extension/"
   if [[ -f "${SOURCE_DIR}/assets/logo.svg" ]]; then
     cp -f "${SOURCE_DIR}/assets/logo.svg" "${TARGET_DIR}/assets/logo.svg"
   fi
@@ -190,6 +207,12 @@ data["mcpServers"]["usage"]["command"] = py_bin
 data["mcpServers"]["usage"]["args"] = ["${PLUGIN_ROOT}/server.py", "--data-dir", "${PLUGIN_DATA}"]
 
 cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+# The hook runs with the same Python.
+hooks_path = cfg_path.with_name("hooks.json")
+hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+hooks["chat-export-buttons"]["PreInvocation"][0]["command"] = chr(34) + py_bin + chr(34) + " chat_card_hook.py"
+hooks_path.write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
 PY
 }
 

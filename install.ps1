@@ -1,5 +1,7 @@
 [CmdletBinding()]
 param(
+    [string]$IdeFolder = "",
+    [switch]$Plugin,
     [string]$Workspace = "",
     [string]$Python = "",
     [switch]$SystemPython,
@@ -47,13 +49,15 @@ function Normalize-Path {
 function Show-Usage {
     $scriptName = Split-Path -Leaf $PSCommandPath
     @"
-Usage: .\$scriptName [OPTIONS]
+Usage: .\$scriptName [IDE folder]
+       .\$scriptName -Plugin [PLUGIN OPTIONS]
 
-Automated installer for the Session Usage & Telemetry Antigravity IDE plugin on Windows.
-By default, installs globally to %USERPROFILE%\.gemini\config\plugins\$PluginName
-with an isolated Python virtual environment (.venv) containing $McpSpec.
+Installs the Session Usage extension into Antigravity IDE.
+With -Plugin, installs the Session Usage & Telemetry plugin instead, globally to
+%USERPROFILE%\.gemini\config\plugins\$PluginName with an isolated Python virtual
+environment (.venv) containing $McpSpec.
 
-Options:
+Plugin options (with -Plugin):
   -Workspace <dir>   Install into <dir>\.agents\plugins\$PluginName instead of global plugins
   -Python <path>     Path to a Python 3.10+ executable (skips auto-discovery)
   -SystemPython      Use 'python -m pip install --user' instead of creating an isolated .venv
@@ -62,9 +66,10 @@ Options:
 
 Examples:
   powershell -ExecutionPolicy Bypass -File .\$scriptName
-  powershell -ExecutionPolicy Bypass -File .\$scriptName -Workspace C:\projects\my-app
-  powershell -ExecutionPolicy Bypass -File .\$scriptName -Python "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
-  powershell -ExecutionPolicy Bypass -File .\$scriptName -Uninstall
+  powershell -ExecutionPolicy Bypass -File .\$scriptName -Plugin
+  powershell -ExecutionPolicy Bypass -File .\$scriptName -Plugin -Workspace C:\projects\my-app
+  powershell -ExecutionPolicy Bypass -File .\$scriptName -Plugin -Python "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+  powershell -ExecutionPolicy Bypass -File .\$scriptName -Plugin -Uninstall
 "@ | Write-Host
 }
 
@@ -245,6 +250,20 @@ if ($Help) {
 
 $SourceDir = Normalize-Path (Split-Path -Parent $MyInvocation.MyCommand.Path)
 
+# Without -Plugin only the IDE extension is installed; what follows is for the plugin.
+if (-not $Plugin) {
+    if ($Workspace -or $Python -or $SystemPython -or $Uninstall) {
+        Fail "-Workspace, -Python, -SystemPython and -Uninstall are plugin options: add -Plugin (run with -Help for usage)."
+    }
+    $ExtensionInstaller = Join-Paths $SourceDir @("extension", "install.ps1")
+    if (-not (Test-Path -LiteralPath $ExtensionInstaller -PathType Leaf)) {
+        Fail "Missing $ExtensionInstaller"
+    }
+    $ErrorActionPreference = "Continue"
+    & $ExtensionInstaller -IdeFolder $IdeFolder
+    exit $LASTEXITCODE
+}
+
 if ($Workspace -and $Workspace.Trim()) {
     if (-not (Test-Path -LiteralPath $Workspace -PathType Container)) {
         Fail "Workspace directory does not exist: $Workspace"
@@ -277,6 +296,8 @@ if ($Uninstall) {
 $RequiredFiles = @(
     @("plugin.json"),
     @("server.py"),
+    @("chat_card_hook.py"),
+    @("hooks.json"),
     @("mcp_config.json"),
     @("ui", "index.html"),
     @("ui", "vendor", "mermaid.min.js"),
@@ -302,7 +323,8 @@ if (-not $SameDir) {
         (Join-Path $TargetNorm "assets"),
         (Join-Paths $TargetNorm @("skills", "session-usage")),
         (Join-Path $TargetNorm "ui"),
-        (Join-Paths $TargetNorm @("ui", "vendor"))
+        (Join-Paths $TargetNorm @("ui", "vendor")),
+        (Join-Path $TargetNorm "extension")
     )
     foreach ($dir in $DirsToCreate) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -311,12 +333,18 @@ if (-not $SameDir) {
     $FilesToCopy = @(
         @("plugin.json"),
         @("server.py"),
+        @("chat_card_hook.py"),
+        @("hooks.json"),
         @("README.md"),
         @("mcp_config.json"),
         @("ui", "index.html"),
         @("ui", "vendor", "mermaid.min.js"),
         @("ui", "vendor", "mermaid.LICENSE"),
-        @("skills", "session-usage", "SKILL.md")
+        @("skills", "session-usage", "SKILL.md"),
+        @("extension", "session-usage.vsix"),
+        @("extension", "install.sh"),
+        @("extension", "install.ps1"),
+        @("extension", "install.cmd")
     )
     foreach ($parts in $FilesToCopy) {
         $srcFile = Join-Paths $SourceDir $parts
@@ -387,6 +415,12 @@ data['mcpServers']['usage']['command'] = py_bin
 data['mcpServers']['usage']['args'] = ['${PLUGIN_ROOT}/server.py', '--data-dir', '${PLUGIN_DATA}']
 
 cfg_path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+
+# The hook runs with the same Python.
+hooks_path = cfg_path.with_name('hooks.json')
+hooks = json.loads(hooks_path.read_text(encoding='utf-8'))
+hooks['chat-export-buttons']['PreInvocation'][0]['command'] = chr(34) + py_bin + chr(34) + ' chat_card_hook.py'
+hooks_path.write_text(json.dumps(hooks, indent=2) + '\n', encoding='utf-8')
 '@
 Invoke-Checked -Exe $PythonBin -Arguments @("-c", $PyUpdateScript, $McpConfigPath, $PythonBin) -FailureMessage "Failed to update mcp_config.json"
 

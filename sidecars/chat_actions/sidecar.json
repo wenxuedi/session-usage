@@ -1,0 +1,22 @@
+{
+  "command": "/home/admin/.gemini/config/plugins/session-usage/.venv/bin/python3",
+  "args": ["main.py"],
+  "restart_policy": "always",
+  "display_name": "Export & Pin",
+  "description": "Export, clear exports and pin buttons for the open chat, behind an icon in its title bar.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Export & Pin",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Export & Pin",
+        "show_in_toolbar": true
+      }
+    ]
+  }
+}
